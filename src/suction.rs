@@ -1,0 +1,1336 @@
+//! "Suction": pulls every file out of the subfolders of a folder and puts it
+//! directly in that folder. Port of `suction/Suction.java`, plus the options
+//! from `ToDo.java`:
+//!
+//! * remove duplicate files (same content as a file already in the folder);
+//! * remove empty folders, to the Recycle Bin or permanently;
+//! * add text before/after the names of the files that are pulled up;
+//! * sort the files into folders by type (Images, Music, Movies, ...);
+//! * undo all of the above.
+//!
+//! Fixes from the Java version: duplicate names use the *last* dot, files with
+//! no extension no longer crash, linked folders are not followed, drive roots
+//! and system folders are refused, and each run has its own undo record.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+/// What a log line is about, so the log file can keep only some kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Info,
+    /// A file was moved (pulled up, sorted or put back).
+    Moved,
+    /// A duplicate file or an empty folder was removed.
+    Removed,
+    Error,
+}
+
+pub type Log<'a> = dyn FnMut(Kind, String) + 'a;
+
+/// A folder that files of some types are sorted into, e.g. Images: jpg, png.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Category {
+    pub folder: String,
+    /// Extensions separated by commas or spaces, with or without the dot.
+    pub extensions: String,
+}
+
+impl Category {
+    fn new(folder: &str, extensions: &str) -> Self {
+        Self {
+            folder: folder.into(),
+            extensions: extensions.into(),
+        }
+    }
+
+    fn matches(&self, ext: &str) -> bool {
+        self.extensions
+            .split([',', ' ', ';'])
+            .map(|e| e.trim().trim_start_matches('.'))
+            .any(|e| !e.is_empty() && e.eq_ignore_ascii_case(ext))
+    }
+}
+
+pub fn default_categories() -> Vec<Category> {
+    vec![
+        Category::new(
+            "Images",
+            "jpg, jpeg, png, gif, bmp, tif, tiff, webp, heic, svg, raw, cr2, nef",
+        ),
+        Category::new("Music", "mp3, wav, flac, aac, ogg, m4a, wma"),
+        Category::new(
+            "Movies",
+            "mp4, mkv, avi, mov, wmv, flv, webm, m4v, mpg, mpeg",
+        ),
+        Category::new(
+            "Documents",
+            "pdf, doc, docx, xls, xlsx, ppt, pptx, txt, rtf, odt, csv, md",
+        ),
+        Category::new("Archives", "zip, rar, 7z, tar, gz, bz2, xz, iso"),
+    ]
+}
+
+/// The choices from the Options window that change what a run does.
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub remove_empty_dirs: bool,
+    pub remove_duplicates: bool,
+    /// Added before / after the name of every file that is pulled up.
+    /// `{folder}` is replaced by the name of the folder the file came from,
+    /// `{n}` by a running number (001, 002, ...).
+    pub prefix: String,
+    pub suffix: String,
+    /// Sort the files in the folder into these folders after pulling them up.
+    pub sort: Option<Vec<Category>>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            remove_empty_dirs: true,
+            remove_duplicates: false,
+            prefix: String::new(),
+            suffix: String::new(),
+            sort: None,
+        }
+    }
+}
+
+/// Files Windows (and macOS) create on their own in folders. They are not
+/// pulled up, and a folder holding only these counts as empty.
+const JUNK_FILES: [&str; 5] = [
+    "thumbs.db",
+    "ehthumbs.db",
+    "ehthumbs_vista.db",
+    "desktop.ini",
+    ".ds_store",
+];
+
+pub fn is_junk(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| JUNK_FILES.contains(&n.to_string_lossy().to_lowercase().as_str()))
+}
+
+/// True if the folder is empty or holds only junk files.
+fn only_junk(dir: &Path) -> std::io::Result<bool> {
+    for item in fs::read_dir(dir)? {
+        let item = item?;
+        if item.file_type()?.is_dir() || !is_junk(&item.path()) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// How duplicate files and empty folders are removed.
+pub trait Remover {
+    fn remove(&mut self, path: &Path) -> Result<(), String>;
+    /// True when removed items can be brought back by Undo.
+    fn recoverable(&self) -> bool;
+}
+
+/// Sends things to the Recycle Bin (what the Java version did).
+pub struct RecycleBin;
+
+impl Remover for RecycleBin {
+    fn remove(&mut self, path: &Path) -> Result<(), String> {
+        trash::delete(path).map_err(|e| e.to_string())
+    }
+    fn recoverable(&self) -> bool {
+        true
+    }
+}
+
+/// Deletes for good, without the Recycle Bin.
+pub struct DeletePermanently;
+
+impl Remover for DeletePermanently {
+    fn remove(&mut self, path: &Path) -> Result<(), String> {
+        let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        if meta.is_dir() {
+            // Only junk files can be left inside; remove_dir fails on anything else.
+            for item in fs::read_dir(path).map_err(|e| e.to_string())? {
+                let item = item.map_err(|e| e.to_string())?;
+                if is_junk(&item.path()) && item.file_type().is_ok_and(|t| t.is_file()) {
+                    fs::remove_file(item.path()).map_err(|e| e.to_string())?;
+                }
+            }
+            fs::remove_dir(path)
+        } else {
+            fs::remove_file(path)
+        }
+        .map_err(|e| e.to_string())
+    }
+    fn recoverable(&self) -> bool {
+        false
+    }
+}
+
+/// One file that was moved: `from` is where it used to be, `to` where it is now.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Move {
+    pub from: PathBuf,
+    pub to: PathBuf,
+}
+
+/// A duplicate file that was removed instead of being moved.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Duplicate {
+    pub path: PathBuf,
+    pub recycled: bool,
+}
+
+/// Everything one run did, so it can be reported, saved and undone.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Report {
+    pub root: PathBuf,
+    /// Pulled-up files first, then sorted files, in the order they happened.
+    pub moves: Vec<Move>,
+    pub sorted: usize,
+    pub duplicates: Vec<Duplicate>,
+    /// Empty folders that were removed, deepest first.
+    pub removed_dirs: Vec<PathBuf>,
+    /// Sorting folders (Images, Music, ...) this run created.
+    pub created_dirs: Vec<PathBuf>,
+    pub errors: usize,
+    /// The run was stopped with Cancel before the end.
+    pub canceled: bool,
+}
+
+impl Report {
+    pub fn changed_anything(&self) -> bool {
+        !self.moves.is_empty() || !self.duplicates.is_empty() || !self.removed_dirs.is_empty()
+    }
+}
+
+/// Checks the folder before a run. Returns the absolute path to work on.
+pub fn validate(folder: &Path) -> Result<PathBuf, String> {
+    if folder.as_os_str().is_empty() {
+        return Err("Invalid file path.".into());
+    }
+    let meta =
+        fs::metadata(folder).map_err(|_| format!("Folder does not exist: {}", display(folder)))?;
+    if !meta.is_dir() {
+        return Err(format!("Not a folder: {}", display(folder)));
+    }
+    let abs =
+        simplify(fs::canonicalize(folder).map_err(|e| format!("Path cannot be accessed: {e}"))?);
+    if fs::read_dir(&abs).is_err() {
+        return Err(format!("Path cannot be accessed: {}", display(&abs)));
+    }
+    if is_protected(&abs) {
+        return Err(format!(
+            "Refusing to run on {}: drive roots, your user folder and system folders are protected.",
+            display(&abs)
+        ));
+    }
+    Ok(abs)
+}
+
+/// Folders where pulling everything up would wreck the system or the user profile.
+fn is_protected(abs: &Path) -> bool {
+    // A drive root (C:\) or filesystem root (/) has no parent.
+    if abs.parent().is_none() {
+        return true;
+    }
+    let vars = [
+        "USERPROFILE",
+        "HOME",
+        "SystemRoot",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+        "APPDATA",
+        "LOCALAPPDATA",
+    ];
+    vars.iter()
+        .filter_map(std::env::var_os)
+        .filter_map(|v| fs::canonicalize(PathBuf::from(v)).ok())
+        .any(|p| same_path(&simplify(p), abs))
+}
+
+/// What a run reports back while it works, and how it is told to stop.
+pub struct Hooks<'a> {
+    pub log: &'a mut dyn FnMut(Kind, String),
+    /// Called with the number of files handled so far (see [`Scan::files`]).
+    pub progress: &'a mut dyn FnMut(usize),
+    pub cancel: &'a AtomicBool,
+}
+
+/// How much a run will have to do.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Scan {
+    /// Files in the subfolders (not counting junk files).
+    pub files: usize,
+    pub folders: usize,
+}
+
+/// Counts the files and subfolders a run would pull from, using the same rules.
+pub fn scan(root: &Path, opts: &Options) -> Scan {
+    fn walk(dir: &Path, scan: &mut Scan) {
+        scan.folders += 1;
+        let Ok(entries) = sorted_entries(dir) else {
+            return;
+        };
+        for e in entries {
+            if e.is_dir {
+                walk(&e.path, scan);
+            } else if !(e.is_link && fs::metadata(&e.path).is_ok_and(|m| m.is_dir()))
+                && !is_junk(&e.path)
+            {
+                scan.files += 1;
+            }
+        }
+    }
+    let mut scan = Scan::default();
+    let skip = sorting_folder_names(opts);
+    if let Ok(entries) = sorted_entries(root) {
+        for e in entries
+            .iter()
+            .filter(|e| e.is_dir && !skip.contains(&lower_name(&e.path)))
+        {
+            walk(&e.path, &mut scan);
+        }
+    }
+    scan
+}
+
+/// Sorting folders made by an earlier run are left alone.
+fn sorting_folder_names(opts: &Options) -> HashSet<String> {
+    opts.sort
+        .iter()
+        .flatten()
+        .map(|c| clean_name(&c.folder).to_lowercase())
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
+fn lower_name(p: &Path) -> String {
+    p.file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+}
+
+/// Runs suction on `root` (already validated).
+pub fn run(root: &Path, opts: &Options, remover: &mut dyn Remover, hooks: &mut Hooks) -> Report {
+    let mut r = Run {
+        root,
+        opts,
+        remover,
+        hooks,
+        done: 0,
+        report: Report {
+            root: root.to_path_buf(),
+            ..Default::default()
+        },
+        sizes: HashMap::new(),
+        counter: 0,
+    };
+    r.go();
+    r.report
+}
+
+struct Run<'a, 'h> {
+    root: &'a Path,
+    opts: &'a Options,
+    remover: &'a mut dyn Remover,
+    hooks: &'a mut Hooks<'h>,
+    /// Files handled so far, for the progress bar.
+    done: usize,
+    report: Report,
+    /// Files in the folder by size, to look for duplicates.
+    sizes: HashMap<u64, Vec<PathBuf>>,
+    counter: u32,
+}
+
+impl Run<'_, '_> {
+    fn info(&mut self, s: String) {
+        (self.hooks.log)(Kind::Info, s)
+    }
+    fn error(&mut self, s: String) {
+        self.report.errors += 1;
+        (self.hooks.log)(Kind::Error, format!("ERROR: {s}"))
+    }
+
+    /// True once Cancel was pressed; remembered in the report.
+    fn canceled(&mut self) -> bool {
+        if !self.report.canceled && self.hooks.cancel.load(Ordering::Relaxed) {
+            self.report.canceled = true;
+            (self.hooks.log)(
+                Kind::Info,
+                "Cancel pressed: stopping. Everything done so far can be undone.".into(),
+            );
+        }
+        self.report.canceled
+    }
+
+    fn go(&mut self) {
+        let root = self.root;
+        self.info(format!("Parent Directory: {}", display(root)));
+        let entries = match sorted_entries(root) {
+            Ok(e) => e,
+            Err(e) => return self.error(format!("cannot read {}: {e}", display(root))),
+        };
+
+        let skip = sorting_folder_names(self.opts);
+
+        if self.opts.remove_duplicates {
+            for e in entries.iter().filter(|e| !e.is_dir && !e.is_link) {
+                if let Ok(m) = fs::metadata(&e.path) {
+                    self.sizes.entry(m.len()).or_default().push(e.path.clone());
+                }
+            }
+        }
+
+        for e in &entries {
+            if !e.is_dir {
+                continue; // files already in the folder stay where they are
+            }
+            if self.canceled() {
+                break;
+            }
+            if skip.contains(&lower_name(&e.path)) {
+                self.info(format!(
+                    "Leaving sorting folder alone: {}",
+                    display(&e.path)
+                ));
+            } else {
+                self.process_dir(&e.path);
+            }
+        }
+
+        let opts = self.opts;
+        if let Some(categories) = &opts.sort
+            && !self.canceled()
+        {
+            self.sort_root(categories);
+        }
+
+        let rep = &self.report;
+        let mut parts = vec![format!("{} file(s) moved", rep.moves.len() - rep.sorted)];
+        if self.opts.remove_duplicates {
+            parts.push(format!("{} duplicate(s) removed", rep.duplicates.len()));
+        }
+        if self.opts.remove_empty_dirs {
+            parts.push(format!(
+                "{} empty folder(s) removed",
+                rep.removed_dirs.len()
+            ));
+        }
+        if self.opts.sort.is_some() {
+            parts.push(format!("{} file(s) sorted", rep.sorted));
+        }
+        parts.push(format!("{} error(s)", rep.errors));
+        let word = if self.report.canceled {
+            "Canceled"
+        } else {
+            "Done"
+        };
+        self.info(format!("{word}: {}.", parts.join(", ")));
+    }
+
+    fn process_dir(&mut self, dir: &Path) {
+        self.info(format!("Directory: {}", display(dir)));
+        let entries = match sorted_entries(dir) {
+            Ok(e) => e,
+            Err(e) => return self.error(format!("cannot read {}: {e}", display(dir))),
+        };
+
+        for e in entries {
+            if self.canceled() {
+                return;
+            }
+            if e.is_dir {
+                self.process_dir(&e.path);
+            } else if e.is_link && fs::metadata(&e.path).map(|m| m.is_dir()).unwrap_or(false) {
+                // A link to a folder elsewhere: leave it alone (its folder stays too).
+                self.info(format!("Skipping linked folder: {}", display(&e.path)));
+            } else if is_junk(&e.path) {
+                // Thumbs.db, desktop.ini...: not worth pulling up.
+            } else {
+                self.pull_file(&e.path);
+                self.done += 1;
+                (self.hooks.progress)(self.done);
+            }
+        }
+
+        if !self.opts.remove_empty_dirs || self.canceled() {
+            return;
+        }
+        match only_junk(dir) {
+            Ok(true) => match self.remover.remove(dir) {
+                Ok(()) => {
+                    let how = if self.remover.recoverable() {
+                        "sent to the Recycle Bin"
+                    } else {
+                        "deleted"
+                    };
+                    (self.hooks.log)(
+                        Kind::Removed,
+                        format!("Empty folder {how}: {}", display(dir)),
+                    );
+                    self.report.removed_dirs.push(dir.to_path_buf());
+                }
+                Err(e) => self.error(format!(
+                    "could not remove empty folder {}: {e}",
+                    display(dir)
+                )),
+            },
+            Ok(false) => {}
+            Err(e) => self.error(format!("cannot read {}: {e}", display(dir))),
+        }
+    }
+
+    fn pull_file(&mut self, source: &Path) {
+        let size = fs::symlink_metadata(source).map(|m| m.len()).ok();
+
+        if self.opts.remove_duplicates
+            && let Some(size) = size
+            && let Some(original) = self.find_duplicate(source, size)
+        {
+            match self.remover.remove(source) {
+                Ok(()) => {
+                    let recycled = self.remover.recoverable();
+                    let how = if recycled {
+                        "sent to the Recycle Bin"
+                    } else {
+                        "deleted"
+                    };
+                    (self.hooks.log)(
+                        Kind::Removed,
+                        format!(
+                            "Duplicate {how}: {}  (same as {})",
+                            display(source),
+                            display(&original)
+                        ),
+                    );
+                    self.report.duplicates.push(Duplicate {
+                        path: source.to_path_buf(),
+                        recycled,
+                    });
+                }
+                Err(e) => self.error(format!(
+                    "could not remove duplicate {}: {e}",
+                    display(source)
+                )),
+            }
+            return;
+        }
+
+        let Some(name) = self.new_name(source) else {
+            return;
+        };
+        let target = free_target(self.root, &name);
+        if self.move_file(source, &target)
+            && self.opts.remove_duplicates
+            && let Some(size) = size
+        {
+            self.sizes.entry(size).or_default().push(target);
+        }
+    }
+
+    /// A file already in the folder with exactly the same content, if any.
+    fn find_duplicate(&mut self, source: &Path, size: u64) -> Option<PathBuf> {
+        let candidates = self.sizes.get(&size)?.clone();
+        for candidate in candidates {
+            match files_equal(source, &candidate) {
+                Ok(true) => return Some(candidate),
+                Ok(false) => {}
+                Err(e) => self.error(format!(
+                    "could not compare {} with {}: {e}",
+                    display(source),
+                    display(&candidate)
+                )),
+            }
+        }
+        None
+    }
+
+    /// The file's name with the prefix and suffix from the options added.
+    fn new_name(&mut self, source: &Path) -> Option<String> {
+        let name = source.file_name()?.to_string_lossy().into_owned();
+        if self.opts.prefix.is_empty() && self.opts.suffix.is_empty() {
+            return Some(name);
+        }
+        self.counter += 1;
+        let folder = source
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let fill = |t: &str| {
+            clean_chars(
+                &t.replace("{folder}", &folder)
+                    .replace("{n}", &format!("{:03}", self.counter)),
+            )
+        };
+        let (prefix, suffix) = (fill(&self.opts.prefix), fill(&self.opts.suffix));
+        let (stem, ext) = split_name(&name);
+        Some(format!("{prefix}{stem}{suffix}{ext}"))
+    }
+
+    fn move_file(&mut self, source: &Path, target: &Path) -> bool {
+        // fs::rename silently replaces an existing file, so free_target must have
+        // found a free name; check again right before moving.
+        if target.symlink_metadata().is_ok() {
+            self.error(format!("{} already exists, skipped.", display(target)));
+            return false;
+        }
+        match fs::rename(source, target) {
+            Ok(()) => {
+                (self.hooks.log)(
+                    Kind::Moved,
+                    format!("Moved: {}  ->  {}", display(source), display(target)),
+                );
+                self.report.moves.push(Move {
+                    from: source.to_path_buf(),
+                    to: target.to_path_buf(),
+                });
+                true
+            }
+            Err(e) => {
+                self.error(format!("could not move {}: {e}", display(source)));
+                false
+            }
+        }
+    }
+
+    /// Moves the files in the folder into Images, Music, ... by extension.
+    fn sort_root(&mut self, categories: &[Category]) {
+        let root = self.root;
+        let entries = match sorted_entries(root) {
+            Ok(e) => e,
+            Err(e) => return self.error(format!("cannot read {}: {e}", display(root))),
+        };
+        for e in entries.into_iter().filter(|e| !e.is_dir && !e.is_link) {
+            let ext = e
+                .path
+                .extension()
+                .map(|x| x.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if ext.is_empty() {
+                continue;
+            }
+            let Some(cat) = categories
+                .iter()
+                .find(|c| !clean_name(&c.folder).is_empty() && c.matches(&ext))
+            else {
+                continue;
+            };
+            let dest = root.join(clean_name(&cat.folder));
+            if !dest.is_dir() {
+                if dest.symlink_metadata().is_ok() {
+                    self.error(format!(
+                        "{} exists but is not a folder; not sorting into it.",
+                        display(&dest)
+                    ));
+                    continue;
+                }
+                if let Err(err) = fs::create_dir(&dest) {
+                    self.error(format!("could not create {}: {err}", display(&dest)));
+                    continue;
+                }
+                self.info(format!("Created sorting folder: {}", display(&dest)));
+                self.report.created_dirs.push(dest.clone());
+            }
+            let Some(name) = e.path.file_name() else {
+                continue;
+            };
+            let target = free_target(&dest, &name.to_string_lossy());
+            if self.move_file(&e.path, &target) {
+                self.report.sorted += 1;
+            }
+        }
+    }
+}
+
+struct Entry {
+    path: PathBuf,
+    is_dir: bool,
+    is_link: bool,
+}
+
+/// Lists a folder sorted by name so runs are predictable (Java used the OS order).
+fn sorted_entries(dir: &Path) -> std::io::Result<Vec<Entry>> {
+    let mut out = Vec::new();
+    for item in fs::read_dir(dir)? {
+        let item = item?;
+        // file_type() does not follow links; junctions count as links on Windows.
+        let ft = item.file_type()?;
+        out.push(Entry {
+            path: item.path(),
+            is_dir: ft.is_dir(),
+            is_link: ft.is_symlink(),
+        });
+    }
+    out.sort_by_key(|e| {
+        e.path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+    });
+    Ok(out)
+}
+
+/// Compares two files byte for byte.
+fn files_equal(a: &Path, b: &Path) -> std::io::Result<bool> {
+    if fs::metadata(a)?.len() != fs::metadata(b)?.len() {
+        return Ok(false);
+    }
+    let (mut ra, mut rb) = (
+        BufReader::new(fs::File::open(a)?),
+        BufReader::new(fs::File::open(b)?),
+    );
+    let (mut ba, mut bb) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
+    loop {
+        let n = read_full(&mut ra, &mut ba)?;
+        let m = read_full(&mut rb, &mut bb)?;
+        if n != m || ba[..n] != bb[..m] {
+            return Ok(false);
+        }
+        if n == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+fn read_full(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match r.read(&mut buf[filled..])? {
+            0 => break,
+            n => filled += n,
+        }
+    }
+    Ok(filled)
+}
+
+/// "photo.jpg" -> ("photo", ".jpg"); "README" -> ("README", ""); ".env" -> (".env", "").
+fn split_name(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(i) if i > 0 => name.split_at(i),
+        _ => (name, ""),
+    }
+}
+
+/// Removes characters Windows does not allow in file names.
+pub fn clean_name(s: &str) -> String {
+    clean_chars(s).trim().to_string()
+}
+
+/// Like `clean_name` but keeps spaces at the ends (for prefixes and suffixes).
+pub fn clean_chars(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() && !r#"<>:"/\|?*"#.contains(*c))
+        .collect()
+}
+
+/// `dir/name`, or `dir/stem (1).ext`, `dir/stem (2).ext`, ... if taken.
+fn free_target(dir: &Path, name: &str) -> PathBuf {
+    let first = dir.join(name);
+    if first.symlink_metadata().is_err() {
+        return first;
+    }
+    let (stem, ext) = split_name(name);
+    (1u32..)
+        .map(|i| dir.join(format!("{stem} ({i}){ext}")))
+        .find(|p| p.symlink_metadata().is_err())
+        .expect("a free name exists")
+}
+
+/// Puts everything back: files moved, sorted or removed as duplicates, and
+/// removed folders. Returns the number of errors.
+pub fn undo(report: &Report, log: &mut Log) -> usize {
+    log(Kind::Info, format!("Undo: {}", display(&report.root)));
+    let mut errors = 0;
+    let mut fail = |log: &mut Log, s: String| {
+        errors += 1;
+        log(Kind::Error, format!("ERROR: {s}"));
+    };
+
+    // Recreate removed folders first (including ones that held no files).
+    for dir in report.removed_dirs.iter().rev() {
+        if let Err(e) = fs::create_dir_all(dir) {
+            fail(log, format!("could not recreate {}: {e}", display(dir)));
+        }
+    }
+
+    let (mut undone, mut restored) = (0, 0);
+    for m in report.moves.iter().rev() {
+        if m.from.symlink_metadata().is_ok() {
+            fail(
+                log,
+                format!("{} already exists, not restored.", display(&m.from)),
+            );
+            continue;
+        }
+        if let Some(parent) = m.from.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        match fs::rename(&m.to, &m.from) {
+            Ok(()) => {
+                undone += 1;
+                log(
+                    Kind::Moved,
+                    format!("Restored: {}  ->  {}", display(&m.to), display(&m.from)),
+                );
+            }
+            Err(e) => fail(log, format!("could not restore {}: {e}", display(&m.to))),
+        }
+    }
+
+    let mut to_restore = Vec::new();
+    for d in &report.duplicates {
+        if !d.recycled {
+            fail(
+                log,
+                format!(
+                    "{} was deleted permanently and cannot be restored.",
+                    display(&d.path)
+                ),
+            );
+        } else if d.path.symlink_metadata().is_ok() {
+            fail(
+                log,
+                format!(
+                    "{} already exists, duplicate not restored.",
+                    display(&d.path)
+                ),
+            );
+        } else {
+            to_restore.push(d.path.clone());
+        }
+    }
+    if !to_restore.is_empty() {
+        for (path, result) in restore_from_recycle_bin(&to_restore) {
+            match result {
+                Ok(()) => {
+                    restored += 1;
+                    log(
+                        Kind::Moved,
+                        format!("Restored from the Recycle Bin: {}", display(&path)),
+                    );
+                }
+                Err(e) => fail(
+                    log,
+                    format!(
+                        "could not restore {} from the Recycle Bin: {e}",
+                        display(&path)
+                    ),
+                ),
+            }
+        }
+    }
+
+    // Sorting folders this run created go away again if they are empty.
+    for dir in report.created_dirs.iter().rev() {
+        let _ = fs::remove_dir(dir);
+    }
+
+    let mut summary = format!("Undo done: {undone} move(s) undone");
+    if !report.duplicates.is_empty() {
+        summary += &format!(", {restored} duplicate(s) restored");
+    }
+    log(Kind::Info, format!("{summary}, {errors} error(s)."));
+    errors
+}
+
+/// Restores files from the Recycle Bin. The bin is read only once, however
+/// many files there are (reading it is the slow part).
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+fn restore_from_recycle_bin(paths: &[PathBuf]) -> Vec<(PathBuf, Result<(), String>)> {
+    let mut items = match trash::os_limited::list() {
+        Ok(items) => items,
+        Err(e) => {
+            return paths
+                .iter()
+                .map(|p| (p.clone(), Err(e.to_string())))
+                .collect();
+        }
+    };
+    // Newest first, so a file deleted twice comes back as the latest copy.
+    items.sort_by_key(|i| std::cmp::Reverse(i.time_deleted));
+    let mut found = Vec::new();
+    let mut results = Vec::new();
+    for path in paths {
+        match items
+            .iter()
+            .position(|i| same_path(&i.original_path(), path))
+        {
+            Some(pos) => found.push((path.clone(), items.remove(pos))),
+            None => results.push((
+                path.clone(),
+                Err("not found in the Recycle Bin".to_string()),
+            )),
+        }
+    }
+    // One operation for all of them; if that fails, try them one by one.
+    let batch: Vec<_> = found.iter().map(|(_, item)| item.clone()).collect();
+    if trash::os_limited::restore_all(batch).is_ok() {
+        results.extend(found.into_iter().map(|(p, _)| (p, Ok(()))));
+    } else {
+        for (path, item) in found {
+            let ok = path.symlink_metadata().is_ok() // restored by the batch before it failed
+                || trash::os_limited::restore_all([item]).is_ok();
+            results.push((
+                path,
+                if ok {
+                    Ok(())
+                } else {
+                    Err("restore failed".to_string())
+                },
+            ));
+        }
+    }
+    results
+}
+
+#[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
+fn restore_from_recycle_bin(paths: &[PathBuf]) -> Vec<(PathBuf, Result<(), String>)> {
+    paths
+        .iter()
+        .map(|p| {
+            (
+                p.clone(),
+                Err("restoring from the trash is not supported on this system".to_string()),
+            )
+        })
+        .collect()
+}
+
+/// Removes the `\\?\` prefix that canonicalize() adds on Windows, which the
+/// Recycle Bin and people both dislike.
+fn simplify(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.len() < 250 && rest.as_bytes().get(1) == Some(&b':') => {
+            PathBuf::from(rest)
+        }
+        _ => p,
+    }
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        display(a).to_lowercase().trim_end_matches('\\')
+            == display(b).to_lowercase().trim_end_matches('\\')
+    } else {
+        a == b
+    }
+}
+
+/// Shows a path without Windows' `\\?\` prefix.
+pub fn display(p: &Path) -> String {
+    let s = p.display().to_string();
+    match s.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deletes for real but claims the Recycle Bin (for tests without one).
+    struct TestRemover;
+    impl Remover for TestRemover {
+        fn remove(&mut self, path: &Path) -> Result<(), String> {
+            DeletePermanently.remove(path)
+        }
+        fn recoverable(&self) -> bool {
+            false
+        }
+    }
+
+    fn temp_root(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("mobe_test_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn touch(p: &Path, content: &str) {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, content).unwrap();
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn quiet() -> impl FnMut(Kind, String) {
+        |_, _| {}
+    }
+
+    fn run_with(root: &Path, opts: &Options) -> Report {
+        let root = validate(root).unwrap();
+        let mut lines = Vec::new();
+        let cancel = AtomicBool::new(false);
+        let rep = run(
+            &root,
+            opts,
+            &mut TestRemover,
+            &mut Hooks {
+                log: &mut |_, l| lines.push(l),
+                progress: &mut |_| {},
+                cancel: &cancel,
+            },
+        );
+        assert_eq!(rep.errors, 0, "{lines:#?}");
+        rep
+    }
+
+    /// Same layout as SuctionTest.java.
+    #[test]
+    fn pulls_files_renames_duplicates_and_removes_empty_folders() {
+        let root = temp_root("layout");
+        for n in 0..4 {
+            touch(&root.join(format!("text{n}.txt")), "root");
+            touch(&root.join("Subfolder1").join(format!("text{n}.txt")), "s1");
+            touch(
+                &root
+                    .join("Subfolder2/Subfolder1")
+                    .join(format!("text{n}.txt")),
+                "s2s1",
+            );
+        }
+        touch(&root.join("Subfolder1/README"), "no extension");
+        touch(&root.join("Subfolder2/Subfolder1/archive.tar.gz"), "gz");
+        touch(&root.join("Subfolder2/archive.tar.gz"), "gz2");
+
+        let report = run_with(&root, &Options::default());
+        assert_eq!(report.moves.len(), 11);
+        assert_eq!(report.removed_dirs.len(), 3);
+        assert_eq!(
+            names(&root),
+            vec![
+                "README",
+                "archive.tar (1).gz",
+                "archive.tar.gz",
+                "text0 (1).txt",
+                "text0 (2).txt",
+                "text0.txt",
+                "text1 (1).txt",
+                "text1 (2).txt",
+                "text1.txt",
+                "text2 (1).txt",
+                "text2 (2).txt",
+                "text2.txt",
+                "text3 (1).txt",
+                "text3 (2).txt",
+                "text3.txt",
+            ]
+        );
+        assert_eq!(fs::read_to_string(root.join("text0.txt")).unwrap(), "root");
+        assert_eq!(
+            fs::read_to_string(root.join("text0 (1).txt")).unwrap(),
+            "s1"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("text0 (2).txt")).unwrap(),
+            "s2s1"
+        );
+
+        assert_eq!(undo(&report, &mut quiet()), 0);
+        assert_eq!(
+            names(&root),
+            vec![
+                "Subfolder1",
+                "Subfolder2",
+                "text0.txt",
+                "text1.txt",
+                "text2.txt",
+                "text3.txt"
+            ]
+        );
+        assert_eq!(
+            names(&root.join("Subfolder2")),
+            vec!["Subfolder1", "archive.tar.gz"]
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("Subfolder2/Subfolder1/text3.txt")).unwrap(),
+            "s2s1"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn keeps_empty_folders_when_asked() {
+        let root = temp_root("keep");
+        touch(&root.join("a/b/f.txt"), "x");
+        let opts = Options {
+            remove_empty_dirs: false,
+            ..Default::default()
+        };
+        let report = run_with(&root, &opts);
+        assert_eq!(report.removed_dirs.len(), 0);
+        assert!(root.join("a/b").is_dir());
+        assert!(root.join("f.txt").is_file());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn removes_duplicates_by_content() {
+        let root = temp_root("dups");
+        touch(&root.join("photo.jpg"), "same bytes");
+        touch(&root.join("a/photo.jpg"), "same bytes"); // same name, same content
+        touch(&root.join("a/copy of photo.jpg"), "same bytes"); // other name, same content
+        touch(&root.join("b/photo.jpg"), "different!"); // same name and size, other content
+        touch(&root.join("b/new.txt"), "new");
+        touch(&root.join("c/new2.txt"), "new"); // duplicate of a file moved earlier in the run
+        let opts = Options {
+            remove_duplicates: true,
+            ..Default::default()
+        };
+        let report = run_with(&root, &opts);
+        assert_eq!(report.duplicates.len(), 3);
+        assert_eq!(names(&root), vec!["new.txt", "photo (1).jpg", "photo.jpg"]);
+        assert_eq!(
+            fs::read_to_string(root.join("photo (1).jpg")).unwrap(),
+            "different!"
+        );
+        // Permanently deleted duplicates cannot come back; the rest does.
+        assert_eq!(undo(&report, &mut quiet()), 3);
+        assert!(root.join("b/photo.jpg").is_file() && root.join("b/new.txt").is_file());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn adds_prefix_and_suffix() {
+        let root = temp_root("rename");
+        touch(&root.join("Vacation/IMG_1.jpg"), "1");
+        touch(&root.join("Vacation/notes"), "2");
+        touch(&root.join("keep.txt"), "3");
+        let opts = Options {
+            prefix: "{folder} - ".into(),
+            suffix: "_{n}".into(),
+            ..Default::default()
+        };
+        let report = run_with(&root, &opts);
+        assert_eq!(
+            names(&root),
+            vec![
+                "Vacation - IMG_1_001.jpg",
+                "Vacation - notes_002",
+                "keep.txt"
+            ]
+        );
+        undo(&report, &mut quiet());
+        assert_eq!(names(&root.join("Vacation")), vec!["IMG_1.jpg", "notes"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn sorts_by_type_and_leaves_sorting_folders_alone() {
+        let root = temp_root("sort");
+        touch(&root.join("a.JPG"), "1");
+        touch(&root.join("sub/b.mp3"), "2");
+        touch(&root.join("sub/c.xyz"), "3");
+        touch(&root.join("Images/old.png"), "4");
+        let opts = Options {
+            sort: Some(default_categories()),
+            ..Default::default()
+        };
+        let report = run_with(&root, &opts);
+        assert_eq!(names(&root), vec!["Images", "Music", "c.xyz"]);
+        assert_eq!(names(&root.join("Images")), vec!["a.JPG", "old.png"]);
+        assert_eq!(names(&root.join("Music")), vec!["b.mp3"]);
+        assert_eq!(report.sorted, 2);
+        assert_eq!(report.created_dirs.len(), 1); // Images already existed
+
+        assert_eq!(undo(&report, &mut quiet()), 0);
+        assert_eq!(names(&root), vec!["Images", "a.JPG", "sub"]);
+        assert_eq!(names(&root.join("sub")), vec!["b.mp3", "c.xyz"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn empty_folders_with_no_files_are_removed_and_restored() {
+        let root = temp_root("empty");
+        fs::create_dir_all(root.join("a/b/c")).unwrap();
+        let report = run_with(&root, &Options::default());
+        assert!(names(&root).is_empty());
+        undo(&report, &mut quiet());
+        assert!(root.join("a/b/c").is_dir());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Uses the real trash, so the folder lives under $HOME (same disk as the trash).
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn duplicates_come_back_from_the_recycle_bin() {
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let root = PathBuf::from(home).join(format!("mobe_trash_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        touch(&root.join("x.txt"), "dup");
+        touch(&root.join("sub/x copy.txt"), "dup");
+        touch(&root.join("sub/deeper/x again.txt"), "dup");
+        let opts = Options {
+            remove_duplicates: true,
+            ..Default::default()
+        };
+        let root = validate(&root).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut hooks = Hooks {
+            log: &mut |_, _| {},
+            progress: &mut |_| {},
+            cancel: &cancel,
+        };
+        let report = run(&root, &opts, &mut RecycleBin, &mut hooks);
+        assert_eq!((report.errors, report.duplicates.len()), (0, 2));
+        assert!(!root.join("sub").exists());
+        assert_eq!(undo(&report, &mut quiet()), 0);
+        assert_eq!(
+            fs::read_to_string(root.join("sub/x copy.txt")).unwrap(),
+            "dup"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn does_not_follow_linked_folders() {
+        let outside = temp_root("outside");
+        touch(&outside.join("secret.txt"), "x");
+        let root = temp_root("links");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("sub/link")).unwrap();
+        let report = run_with(&root, &Options::default());
+        assert_eq!(report.moves.len(), 0);
+        assert!(outside.join("secret.txt").exists());
+        assert!(root.join("sub/link").exists());
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn rejects_bad_paths() {
+        assert!(validate(Path::new("")).is_err());
+        assert!(validate(Path::new("/definitely/not/here")).is_err());
+        assert!(validate(Path::new("/")).is_err());
+        let root = temp_root("file");
+        touch(&root.join("f.txt"), "");
+        assert!(validate(&root.join("f.txt")).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn junk_files_are_not_pulled_and_do_not_keep_folders() {
+        let root = temp_root("junk");
+        touch(&root.join("a/Thumbs.db"), "x");
+        touch(&root.join("a/desktop.ini"), "x");
+        touch(&root.join("a/photo.jpg"), "1");
+        touch(&root.join("b/desktop.ini"), "x");
+        touch(&root.join("desktop.ini"), "root's own");
+        assert_eq!(
+            scan(&root, &Options::default()),
+            Scan {
+                files: 1,
+                folders: 2
+            }
+        );
+        let report = run_with(&root, &Options::default());
+        assert_eq!(report.moves.len(), 1);
+        assert_eq!(report.removed_dirs.len(), 2);
+        assert_eq!(names(&root), vec!["desktop.ini", "photo.jpg"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn scan_skips_sorting_folders_and_links() {
+        let root = temp_root("scan");
+        touch(&root.join("a/1.txt"), "1");
+        touch(&root.join("a/b/2.txt"), "2");
+        touch(&root.join("Images/3.jpg"), "3");
+        touch(&root.join("top.txt"), "4");
+        assert_eq!(
+            scan(&root, &Options::default()),
+            Scan {
+                files: 3,
+                folders: 3
+            }
+        );
+        let sorting = Options {
+            sort: Some(default_categories()),
+            ..Default::default()
+        };
+        assert_eq!(
+            scan(&root, &sorting),
+            Scan {
+                files: 2,
+                folders: 2
+            }
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn cancel_stops_and_what_was_done_can_be_undone() {
+        let root = temp_root("cancel");
+        for i in 0..10 {
+            touch(&root.join(format!("sub/f{i}.txt")), "x");
+        }
+        let root = validate(&root).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut progress = Vec::new();
+        let mut on_progress = |n: usize| {
+            progress.push(n);
+            if n == 3 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        };
+        let report = {
+            let mut hooks = Hooks {
+                log: &mut |_, _| {},
+                progress: &mut on_progress,
+                cancel: &cancel,
+            };
+            run(&root, &Options::default(), &mut TestRemover, &mut hooks)
+        };
+        assert!(report.canceled);
+        assert_eq!(report.moves.len(), 3);
+        assert_eq!(progress, vec![1, 2, 3]);
+        assert!(root.join("sub").is_dir()); // not removed: it still has files
+        assert_eq!(undo(&report, &mut quiet()), 0);
+        assert_eq!(names(&root.join("sub")).len(), 10);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn report_survives_saving() {
+        let report = Report {
+            root: "/x".into(),
+            moves: vec![Move {
+                from: "/x/a/b".into(),
+                to: "/x/b".into(),
+            }],
+            ..Default::default()
+        };
+        let back: Report = serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();
+        assert_eq!(back.moves[0].from, PathBuf::from("/x/a/b"));
+    }
+
+    #[test]
+    fn name_helpers() {
+        assert_eq!(split_name("a.tar.gz"), ("a.tar", ".gz"));
+        assert_eq!(split_name(".env"), (".env", ""));
+        assert_eq!(clean_name(" a<b>:c? "), "abc");
+    }
+}

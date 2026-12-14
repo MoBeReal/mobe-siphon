@@ -1,0 +1,1035 @@
+//! The window: menus, toolbar with progress and undo history, drop area, log,
+//! and the Settings, About and confirmation windows. File work runs on a
+//! background thread.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, RichText};
+
+use crate::history::{self, HistoryEntry};
+use crate::logfile::{self, LogFile};
+use crate::settings::Settings;
+use crate::single_instance::{self, Request};
+use crate::suction::{self, Hooks, Kind, Options, Report, Scan, default_categories};
+use crate::{APP_NAME, StartArgs, WINDOW_ICON_PNG, decode_png};
+
+const MAX_LOG_LINES: usize = 20_000;
+
+/// Same format as the Java version: `yyyy/MM/dd HH:mm:ss message`.
+fn stamp(line: &str) -> String {
+    format!(
+        "{} {line}",
+        chrono::Local::now().format("%Y/%m/%d %H:%M:%S")
+    )
+}
+
+/// A big run waiting for the user to say yes or no.
+pub struct ConfirmRequest {
+    root: PathBuf,
+    scan: Scan,
+    reply: Sender<bool>,
+}
+
+pub enum Msg {
+    Log(Kind, String),
+    /// One folder finished; its report is kept for undo.
+    Finished(Report),
+    Progress {
+        done: usize,
+        total: usize,
+    },
+    Confirm(ConfirmRequest),
+    JobDone,
+    /// A second launch handed over its folders.
+    Remote(Request),
+    // Sent by the tray icon (Windows only).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    ShowWindow,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    UndoLast,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Exit,
+}
+
+enum Job {
+    Suction {
+        folders: Vec<PathBuf>,
+        options: Options,
+        recycle: bool,
+        confirm_over: Option<usize>,
+    },
+    Undo(Report),
+}
+
+pub struct App {
+    settings: Settings,
+    log: Vec<(Kind, String)>,
+    log_file: LogFile,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    busy: bool,
+    queue: VecDeque<Job>,
+    cancel: Arc<AtomicBool>,
+    progress: Option<(usize, usize)>,
+    confirm: Option<ConfirmRequest>,
+    history: Vec<HistoryEntry>,
+    selected: usize,
+    show_settings: bool,
+    show_about: bool,
+    first_frame: bool,
+    start_hidden: bool,
+    quitting: bool,
+    icon: Option<egui::TextureHandle>,
+    #[cfg(windows)]
+    tray: Option<crate::tray::Tray>,
+    #[cfg(windows)]
+    context_menu: bool,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, args: StartArgs) -> Self {
+        let settings: Settings = cc
+            .storage
+            .and_then(|s| eframe::get_value(s, eframe::APP_KEY))
+            .unwrap_or_default();
+        let (tx, rx) = channel();
+
+        #[cfg(windows)]
+        let tray = match crate::tray::Tray::new(&cc.egui_ctx, tx.clone()) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                let _ = tx.send(Msg::Log(
+                    Kind::Error,
+                    stamp(&format!("System tray is not available: {e}")),
+                ));
+                None
+            }
+        };
+
+        // Later launches (e.g. from the Explorer menu) send their folders here.
+        if let Some(listener) = args.listener {
+            let (tx, ctx) = (tx.clone(), cc.egui_ctx.clone());
+            single_instance::serve(listener, move |request| {
+                let _ = tx.send(Msg::Remote(request));
+                ctx.request_repaint();
+            });
+        }
+
+        let mut app = Self {
+            history: if settings.enable_undo {
+                history::load()
+            } else {
+                Vec::new()
+            },
+            settings,
+            log: Vec::new(),
+            log_file: LogFile::default(),
+            tx,
+            rx,
+            busy: false,
+            queue: VecDeque::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            progress: None,
+            confirm: None,
+            selected: 0,
+            show_settings: false,
+            show_about: false,
+            first_frame: true,
+            start_hidden: false,
+            quitting: false,
+            icon: None,
+            #[cfg(windows)]
+            tray,
+            #[cfg(windows)]
+            context_menu: crate::context_menu::is_registered(),
+        };
+        app.selected = app.history.len().saturating_sub(1);
+        app.start_hidden = args.start_hidden && app.has_tray() && args.folders.is_empty();
+        app.push(
+            Kind::Info,
+            "Ready. Drag & drop a folder, or click \"Select folder\".".into(),
+        );
+        app.update_tray();
+        if !args.folders.is_empty() {
+            app.enqueue_folders(&cc.egui_ctx, args.folders);
+        }
+        app
+    }
+
+    fn has_tray(&self) -> bool {
+        #[cfg(windows)]
+        return self.tray.is_some();
+        #[cfg(not(windows))]
+        return false;
+    }
+
+    fn update_tray(&self) {
+        #[cfg(windows)]
+        if let Some(tray) = &self.tray {
+            let last = self.history.last().filter(|_| self.settings.enable_undo);
+            tray.set_undo(last.map(|h| {
+                h.report
+                    .root
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            }));
+        }
+    }
+
+    /// Saves the history and refreshes the tray menu after it changed.
+    fn history_changed(&mut self) {
+        self.selected = self.history.len().saturating_sub(1);
+        if let Err(e) = history::save(&mut self.history) {
+            self.push(
+                Kind::Error,
+                format!("ERROR: could not save the undo history: {e}"),
+            );
+        }
+        self.update_tray();
+    }
+
+    fn push(&mut self, kind: Kind, line: String) {
+        self.push_stamped(kind, stamp(&line));
+    }
+
+    fn push_stamped(&mut self, kind: Kind, line: String) {
+        let to_file = match kind {
+            Kind::Error => self.settings.log_errors,
+            Kind::Info | Kind::Moved | Kind::Removed => self.settings.log_moves,
+        };
+        if to_file {
+            self.log_file.write(&line);
+        }
+        self.log.push((kind, line));
+        if self.log.len() > MAX_LOG_LINES {
+            let extra = self.log.len() - MAX_LOG_LINES;
+            self.log.drain(..extra);
+        }
+    }
+
+    fn enqueue_folders(&mut self, ctx: &egui::Context, folders: Vec<PathBuf>) {
+        let s = &self.settings;
+        let job = Job::Suction {
+            folders,
+            options: s.options(),
+            recycle: s.use_recycle_bin,
+            confirm_over: s.confirm_large.then_some(s.confirm_over),
+        };
+        self.queue.push_back(job);
+        self.start_next(ctx);
+    }
+
+    /// Runs the next queued job on a worker thread so the window stays responsive.
+    fn start_next(&mut self, ctx: &egui::Context) {
+        if self.busy {
+            return;
+        }
+        let Some(job) = self.queue.pop_front() else {
+            return;
+        };
+        self.busy = true;
+        self.progress = None;
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.cancel.clone();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let send = |m: Msg| {
+                let _ = tx.send(m);
+                ctx.request_repaint();
+            };
+            let mut log = |kind: Kind, line: String| send(Msg::Log(kind, stamp(&line)));
+            match job {
+                Job::Suction {
+                    folders,
+                    options,
+                    recycle,
+                    confirm_over,
+                } => {
+                    for folder in folders {
+                        if cancel.load(Ordering::Relaxed) {
+                            log(
+                                Kind::Info,
+                                format!("Canceled, not started: {}", suction::display(&folder)),
+                            );
+                            continue;
+                        }
+                        log(
+                            Kind::Info,
+                            format!("Folder Selected: {}", suction::display(&folder)),
+                        );
+                        let root = match suction::validate(&folder) {
+                            Ok(root) => root,
+                            Err(e) => {
+                                log(Kind::Error, format!("ERROR: {e}"));
+                                continue;
+                            }
+                        };
+                        let scan = suction::scan(&root, &options);
+                        if let Some(limit) = confirm_over
+                            && scan.files > limit
+                        {
+                            let (reply, answer) = channel();
+                            send(Msg::Confirm(ConfirmRequest {
+                                root: root.clone(),
+                                scan,
+                                reply,
+                            }));
+                            if !answer.recv().unwrap_or(false) {
+                                log(
+                                    Kind::Info,
+                                    format!(
+                                        "Not confirmed, nothing moved: {}",
+                                        suction::display(&root)
+                                    ),
+                                );
+                                continue;
+                            }
+                        }
+                        let total = scan.files;
+                        send(Msg::Progress { done: 0, total });
+                        let mut last = Instant::now();
+                        let mut progress = |done: usize| {
+                            if done == total || last.elapsed() > Duration::from_millis(50) {
+                                last = Instant::now();
+                                send(Msg::Progress { done, total });
+                            }
+                        };
+                        let mut hooks = Hooks {
+                            log: &mut log,
+                            progress: &mut progress,
+                            cancel: &cancel,
+                        };
+                        let report = if recycle {
+                            suction::run(&root, &options, &mut suction::RecycleBin, &mut hooks)
+                        } else {
+                            suction::run(
+                                &root,
+                                &options,
+                                &mut suction::DeletePermanently,
+                                &mut hooks,
+                            )
+                        };
+                        send(Msg::Finished(report));
+                    }
+                }
+                Job::Undo(report) => {
+                    suction::undo(&report, &mut log);
+                }
+            }
+            send(Msg::JobDone);
+        });
+    }
+
+    /// Stops the running job (what it did so far stays undoable) and drops queued ones.
+    fn cancel_all(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if !self.queue.is_empty() {
+            self.push(
+                Kind::Info,
+                format!("Canceled {} queued job(s).", self.queue.len()),
+            );
+            self.queue.clear();
+        }
+        if let Some(c) = self.confirm.take() {
+            let _ = c.reply.send(false);
+        }
+    }
+
+    fn show_window(&self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    fn exit(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        self.cancel_all();
+        self.log_file.flush();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn pick_folder(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        match rfd::FileDialog::new()
+            .set_title("Select a folder")
+            .set_parent(frame)
+            .pick_folder()
+        {
+            Some(folder) => self.enqueue_folders(ctx, vec![folder]),
+            None => self.push(Kind::Info, "Open command canceled.".into()),
+        }
+    }
+
+    fn can_undo(&self) -> bool {
+        self.settings.enable_undo && !self.busy && !self.history.is_empty()
+    }
+
+    fn undo(&mut self, ctx: &egui::Context, index: usize) {
+        if self.can_undo() && index < self.history.len() {
+            let entry = self.history.remove(index);
+            self.history_changed();
+            self.queue.push_back(Job::Undo(entry.report));
+            self.start_next(ctx);
+        }
+    }
+
+    fn apply_window_level(&self, ctx: &egui::Context) {
+        let level = if self.settings.always_on_top {
+            egui::WindowLevel::AlwaysOnTop
+        } else {
+            egui::WindowLevel::Normal
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+    }
+
+    // ----- parts of the window -----
+
+    fn menu_bar(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                if ui.button("Select folder…").clicked() {
+                    ui.close();
+                    self.pick_folder(&ctx, frame);
+                }
+                if ui.button("Open log folder").clicked() {
+                    logfile::open_folder(&logfile::log_dir());
+                    ui.close();
+                }
+                ui.separator();
+                if self.has_tray() && ui.button("Hide to tray").clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    ui.close();
+                }
+                if ui.button("Exit").clicked() {
+                    self.exit(&ctx);
+                }
+            });
+
+            // Stays open while ticking boxes; closes on a click outside.
+            let config = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            egui::containers::menu::MenuButton::new("Options").config(config).ui(ui, |ui| {
+                let s = &mut self.settings;
+                if ui.checkbox(&mut s.always_on_top, "Keep window on top").changed() {
+                    self.apply_window_level(&ctx);
+                }
+                let s = &mut self.settings;
+                ui.checkbox(&mut s.remove_empty_dirs, "Remove empty folders");
+                ui.checkbox(&mut s.remove_duplicates, "Remove duplicate files").on_hover_text(
+                    "A file with exactly the same content as a file already in the folder is removed instead of being moved.",
+                );
+                ui.checkbox(&mut s.use_recycle_bin, "Delete using the Recycle Bin").on_hover_text(
+                    "When off, duplicates and empty folders are deleted for good and Undo can't bring duplicates back.",
+                );
+                ui.checkbox(&mut s.sort_enabled, "Sort files into folders by type");
+                ui.checkbox(&mut s.confirm_large, format!("Ask before moving more than {} files", s.confirm_over))
+                    .on_hover_text("Change the number in \"Rename, sorting and log settings…\".");
+                ui.separator();
+                if ui.checkbox(&mut s.enable_undo, "Enable Undo").changed() && !s.enable_undo {
+                    self.history.clear();
+                    self.history_changed();
+                }
+                let s = &mut self.settings;
+                ui.checkbox(&mut s.exit_when_finished, "Exit when finished");
+                #[cfg(windows)]
+                {
+                    let mut on = self.context_menu;
+                    if ui
+                        .checkbox(&mut on, "Add to Explorer right-click menu")
+                        .on_hover_text("Right-click a folder → \"Pull files up with MoBe\". On Windows 11 it's under \"Show more options\".")
+                        .changed()
+                    {
+                        let result = if on { crate::context_menu::register() } else { crate::context_menu::unregister() };
+                        match result {
+                            Ok(()) => {
+                                self.context_menu = on;
+                                let msg = if on { "Added to the Explorer right-click menu." } else { "Removed from the Explorer right-click menu." };
+                                self.push(Kind::Info, msg.into());
+                            }
+                            Err(e) => self.push(Kind::Error, format!("ERROR: could not change the Explorer menu: {e}")),
+                        }
+                    }
+                }
+                ui.separator();
+                if ui.button("Rename, sorting and log settings…").clicked() {
+                    self.show_settings = true;
+                    ui.close();
+                }
+            });
+
+            ui.menu_button("Help", |ui| {
+                if ui.button("About MoBe File Manager").clicked() {
+                    self.show_about = true;
+                    ui.close();
+                }
+            });
+        });
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        ui.horizontal(|ui| {
+            if ui.button("Select folder…").clicked() {
+                self.pick_folder(&ctx, frame);
+            }
+            ui.separator();
+
+            let can_undo = self.can_undo();
+            let off_tip = if self.busy {
+                "Wait for the current job to finish"
+            } else if self.settings.enable_undo {
+                "Nothing to undo yet"
+            } else {
+                "Undo is turned off in Options"
+            };
+            let last_tip = self
+                .history
+                .last()
+                .map(|h| format!("Undo {}", h.label()))
+                .unwrap_or_default();
+            if ui
+                .add_enabled(can_undo, egui::Button::new("↩ Undo last"))
+                .on_hover_text(last_tip)
+                .on_disabled_hover_text(off_tip)
+                .clicked()
+            {
+                self.undo(&ctx, self.history.len() - 1);
+            }
+
+            ui.label("History:");
+            self.selected = self.selected.min(self.history.len().saturating_sub(1));
+            let text = self
+                .history
+                .get(self.selected)
+                .map(HistoryEntry::label)
+                .unwrap_or_else(|| "(empty)".into());
+            ui.add_enabled_ui(!self.history.is_empty(), |ui| {
+                egui::ComboBox::from_id_salt("history")
+                    .width(330.0)
+                    .truncate()
+                    .selected_text(text)
+                    .show_ui(ui, |ui| {
+                        for (i, h) in self.history.iter().enumerate().rev() {
+                            ui.selectable_value(&mut self.selected, i, h.label());
+                        }
+                    });
+            });
+            let older = self.selected + 1 < self.history.len();
+            let tip = if older {
+                "Undo this run. Files that later runs moved again may not go back."
+            } else {
+                "Undo this run"
+            };
+            if ui
+                .add_enabled(can_undo, egui::Button::new("Undo selected"))
+                .on_hover_text(tip)
+                .on_disabled_hover_text(off_tip)
+                .clicked()
+            {
+                self.undo(&ctx, self.selected);
+            }
+
+            if self.busy {
+                ui.separator();
+                if ui
+                    .button("Cancel")
+                    .on_hover_text("Stop now. What was already done can be undone.")
+                    .clicked()
+                {
+                    self.cancel_all();
+                }
+                match self.progress {
+                    Some((done, total)) if total > 0 => {
+                        let text = format!("{done} / {total} files");
+                        ui.add(
+                            egui::ProgressBar::new(done as f32 / total as f32)
+                                .desired_width(170.0)
+                                .text(text),
+                        );
+                    }
+                    _ => {
+                        ui.spinner();
+                        ui.label("Working…");
+                    }
+                }
+                if !self.queue.is_empty() {
+                    ui.label(format!("+{} queued", self.queue.len()));
+                }
+            }
+        });
+    }
+
+    fn active_options_line(&self) -> String {
+        let s = &self.settings;
+        let mut on = Vec::new();
+        if s.remove_duplicates {
+            on.push("remove duplicates");
+        }
+        if s.remove_empty_dirs {
+            on.push(if s.use_recycle_bin {
+                "empty folders → Recycle Bin"
+            } else {
+                "delete empty folders"
+            });
+        }
+        if !s.prefix.is_empty() || !s.suffix.is_empty() {
+            on.push("rename");
+        }
+        if s.sort_enabled {
+            on.push("sort by type");
+        }
+        if s.exit_when_finished {
+            on.push("exit when finished");
+        }
+        if on.is_empty() {
+            String::new()
+        } else {
+            format!("On: {}", on.join(" · "))
+        }
+    }
+
+    fn drop_area(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame, hovering: bool) {
+        let rect = ui.available_rect_before_wrap().shrink(4.0);
+        let response = ui
+            .allocate_rect(rect, egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let v = ui.visuals();
+        let (stroke, fill) = if hovering {
+            (
+                v.selection.stroke.color,
+                v.selection.bg_fill.gamma_multiply(0.25),
+            )
+        } else if response.hovered() {
+            (v.widgets.hovered.fg_stroke.color, v.faint_bg_color)
+        } else {
+            (
+                v.widgets.noninteractive.fg_stroke.color.gamma_multiply(0.5),
+                Color32::TRANSPARENT,
+            )
+        };
+        let weak = v.weak_text_color();
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            12.0,
+            fill,
+            egui::Stroke::new(2.0, stroke),
+            egui::StrokeKind::Inside,
+        );
+        let (title, hint) = if hovering {
+            ("Release to pull the files up", String::new())
+        } else {
+            (
+                "Drag & drop a folder here",
+                "or click to choose one".to_string(),
+            )
+        };
+        let c = rect.center();
+        painter.text(
+            c - egui::vec2(0.0, 14.0),
+            egui::Align2::CENTER_CENTER,
+            title,
+            egui::FontId::proportional(22.0),
+            stroke,
+        );
+        painter.text(
+            c + egui::vec2(0.0, 14.0),
+            egui::Align2::CENTER_CENTER,
+            hint,
+            egui::FontId::proportional(15.0),
+            stroke,
+        );
+        let line = self.active_options_line();
+        painter.text(
+            rect.center_bottom() - egui::vec2(0.0, 14.0),
+            egui::Align2::CENTER_BOTTOM,
+            line,
+            egui::FontId::proportional(13.0),
+            weak,
+        );
+        if response.clicked() {
+            self.pick_folder(&ui.ctx().clone(), frame);
+        }
+    }
+
+    fn log_panel(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.strong("Log");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Clear log").clicked() {
+                    self.log.clear();
+                }
+                if ui.small_button("Open log folder").clicked() {
+                    logfile::open_folder(&logfile::log_dir());
+                }
+            });
+        });
+        let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
+        let v = ui.visuals().clone();
+        egui::ScrollArea::both()
+            .auto_shrink(false)
+            .stick_to_bottom(true)
+            .show_rows(ui, row_height, self.log.len(), |ui, rows| {
+                for (kind, line) in &self.log[rows] {
+                    let color = match kind {
+                        Kind::Error => v.error_fg_color,
+                        Kind::Removed => v.warn_fg_color,
+                        Kind::Moved => v.text_color(),
+                        Kind::Info => v.weak_text_color(),
+                    };
+                    ui.add(egui::Label::new(RichText::new(line).monospace().color(color)).extend());
+                }
+            });
+    }
+
+    /// "Move 1,240 files from 85 folders into …?"
+    fn confirm_window(&mut self, ctx: &egui::Context) {
+        let Some(req) = &self.confirm else { return };
+        let mut answer = None;
+        egui::Modal::new(egui::Id::unique("confirm")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.heading("Big folder");
+            ui.add_space(6.0);
+            ui.label(format!(
+                "This will move {} files out of {} subfolders into:",
+                group_digits(req.scan.files),
+                group_digits(req.scan.folders)
+            ));
+            ui.label(RichText::new(suction::display(&req.root)).strong());
+            ui.add_space(4.0);
+            ui.label(RichText::new("You can undo it afterwards.").weak());
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .button(
+                        RichText::new(format!("Move {} files", group_digits(req.scan.files)))
+                            .strong(),
+                    )
+                    .clicked()
+                {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    answer = Some(false);
+                }
+            });
+        });
+        if let Some(yes) = answer
+            && let Some(req) = self.confirm.take()
+        {
+            let _ = req.reply.send(yes);
+        }
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_settings;
+        egui::Window::new("Rename, sorting and log settings")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                let s = &mut self.settings;
+                ui.heading("Rename the files that are pulled up");
+                egui::Grid::new("rename")
+                    .num_columns(2)
+                    .spacing([8.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Add before the name:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut s.prefix)
+                                .hint_text("e.g. {folder} - ")
+                                .desired_width(220.0),
+                        );
+                        ui.end_row();
+                        ui.label("Add after the name:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut s.suffix)
+                                .hint_text("e.g. _{n}")
+                                .desired_width(220.0),
+                        );
+                        ui.end_row();
+                    });
+                ui.label(
+                    RichText::new(
+                        "{folder} = the folder the file came from   {n} = 001, 002, 003…",
+                    )
+                    .weak(),
+                );
+                let example = rename_example(&s.prefix, &s.suffix);
+                ui.label(format!("Example: Vacation\\IMG_1.jpg  →  {example}"));
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.heading("Sort by type");
+                    ui.checkbox(
+                        &mut s.sort_enabled,
+                        "after pulling, move files into these folders",
+                    );
+                });
+                ui.add_enabled_ui(s.sort_enabled, |ui| {
+                    let mut remove = None;
+                    egui::Grid::new("categories")
+                        .num_columns(3)
+                        .spacing([8.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.strong("Folder");
+                            ui.strong("File types");
+                            ui.end_row();
+                            for (i, c) in s.categories.iter_mut().enumerate() {
+                                ui.add_sized(
+                                    [120.0, 20.0],
+                                    egui::TextEdit::singleline(&mut c.folder),
+                                );
+                                ui.add_sized(
+                                    [380.0, 20.0],
+                                    egui::TextEdit::singleline(&mut c.extensions),
+                                );
+                                if ui.small_button("✖").on_hover_text("Remove").clicked() {
+                                    remove = Some(i);
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    if let Some(i) = remove {
+                        s.categories.remove(i);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Add folder").clicked() {
+                            s.categories.push(suction::Category {
+                                folder: "New folder".into(),
+                                extensions: String::new(),
+                            });
+                        }
+                        if ui.button("Reset to defaults").clicked() {
+                            s.categories = default_categories();
+                        }
+                    });
+                    ui.label(
+                        RichText::new(
+                            "These folders are left alone the next time you pull the same folder.",
+                        )
+                        .weak(),
+                    );
+                });
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.heading("Safety");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut s.confirm_large, "Ask before moving more than");
+                    ui.add_enabled(
+                        s.confirm_large,
+                        egui::DragValue::new(&mut s.confirm_over)
+                            .range(1..=1_000_000)
+                            .speed(10),
+                    );
+                    ui.label("files");
+                });
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.heading("Log files");
+                ui.checkbox(&mut s.log_moves, "Log moved and removed files");
+                ui.checkbox(&mut s.log_errors, "Log errors");
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(suction::display(&logfile::log_dir())).weak());
+                    if ui.small_button("Open").clicked() {
+                        logfile::open_folder(&logfile::log_dir());
+                    }
+                });
+            });
+        self.show_settings = open;
+    }
+
+    fn about_window(&mut self, ctx: &egui::Context) {
+        let icon = self
+            .icon
+            .get_or_insert_with(|| {
+                let (rgba, w, h) = decode_png(WINDOW_ICON_PNG);
+                let image =
+                    egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                ctx.load_texture("app-icon", image, egui::TextureOptions::LINEAR)
+            })
+            .clone();
+        let mut open = self.show_about;
+        egui::Window::new("About").open(&mut open).collapsible(false).resizable(false).min_width(480.0).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(egui::Image::new(&icon).fit_to_exact_size(egui::vec2(96.0, 96.0)));
+                ui.vertical(|ui| {
+                    ui.heading(APP_NAME);
+                    ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                    ui.add_space(6.0);
+                    ui.label("Pulls every file out of a folder's subfolders and puts it in the folder itself.");
+                });
+            });
+            ui.add_space(8.0);
+            for line in [
+                "Drag a folder onto the window, click to choose one, or right-click a folder in Explorer (turn this on in Options).",
+                "Files with the same name get (1), (2)… added. Thumbs.db and desktop.ini are left behind.",
+                "Undo puts everything back, including removed duplicates if they went to the Recycle Bin. The last 50 runs are kept, even after closing the app.",
+                "Closing the window keeps the app in the system tray; use the tray icon's Exit to quit.",
+            ] {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("•");
+                    ui.label(line);
+                });
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new(format!("Logs and history: {}", suction::display(&logfile::data_dir()))).weak());
+        });
+        self.show_about = open;
+    }
+}
+
+/// What IMG_1.jpg from the Vacation folder would be called.
+fn rename_example(prefix: &str, suffix: &str) -> String {
+    let fill =
+        |t: &str| suction::clean_chars(&t.replace("{folder}", "Vacation").replace("{n}", "001"));
+    format!("{}IMG_1{}.jpg", fill(prefix), fill(suffix))
+}
+
+/// 1240 -> "1,240"
+fn group_digits(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+impl eframe::App for App {
+    /// Runs even while the window is hidden in the tray.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if std::mem::take(&mut self.first_frame) {
+            self.apply_window_level(ctx);
+            if self.start_hidden {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+        }
+
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                Msg::Log(kind, line) => self.push_stamped(kind, line),
+                Msg::Progress { done, total } => self.progress = Some((done, total)),
+                Msg::Confirm(req) => {
+                    self.show_window(ctx);
+                    self.confirm = Some(req);
+                }
+                Msg::Finished(report) => {
+                    if self.settings.enable_undo && report.changed_anything() {
+                        self.history.push(HistoryEntry::new(report));
+                        self.history_changed();
+                    }
+                }
+                Msg::JobDone => {
+                    self.busy = false;
+                    self.progress = None;
+                    self.log_file.flush();
+                    self.start_next(ctx);
+                    if !self.busy && self.settings.exit_when_finished {
+                        self.exit(ctx);
+                    }
+                }
+                Msg::Remote(request) => {
+                    if request.show || !request.folders.is_empty() {
+                        self.show_window(ctx);
+                    }
+                    if !request.folders.is_empty() {
+                        self.enqueue_folders(
+                            ctx,
+                            request.folders.into_iter().map(PathBuf::from).collect(),
+                        );
+                    }
+                }
+                Msg::ShowWindow => self.show_window(ctx),
+                Msg::UndoLast => {
+                    if self.can_undo() {
+                        self.show_window(ctx);
+                        self.undo(ctx, self.history.len() - 1);
+                    }
+                }
+                Msg::Exit => self.exit(ctx),
+            }
+        }
+
+        // Closing the window hides it to the tray, like the Java HIDE_ON_CLOSE.
+        if ctx.input(|i| i.viewport().close_requested()) && self.has_tray() && !self.quitting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
+        // Folders dropped anywhere on the window.
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            let (folders, others): (Vec<_>, Vec<_>) = dropped.into_iter().partition(|p| p.is_dir());
+            for f in others {
+                self.push(
+                    Kind::Info,
+                    format!("Not a folder, ignored: {}", suction::display(&f)),
+                );
+            }
+            if !folders.is_empty() {
+                self.enqueue_folders(&ctx, folders);
+            }
+        }
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+
+        egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui, frame));
+        egui::Panel::top("toolbar").show(ui, |ui| {
+            ui.add_space(5.0);
+            self.toolbar(ui, frame);
+            ui.add_space(5.0);
+        });
+        egui::Panel::bottom("log")
+            .resizable(true)
+            .default_size(200.0)
+            .min_size(80.0)
+            .show(ui, |ui| self.log_panel(ui));
+        egui::CentralPanel::default_margins().show(ui, |ui| self.drop_area(ui, frame, hovering));
+
+        if self.show_settings {
+            self.settings_window(&ctx);
+        }
+        if self.show_about {
+            self.about_window(&ctx);
+        }
+        self.confirm_window(&ctx);
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, eframe::APP_KEY, &self.settings);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn groups_digits() {
+        assert_eq!(super::group_digits(7), "7");
+        assert_eq!(super::group_digits(1240), "1,240");
+        assert_eq!(super::group_digits(1234567), "1,234,567");
+    }
+}

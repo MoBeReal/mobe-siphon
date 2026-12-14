@@ -1,0 +1,93 @@
+# MoBe File Manager (Rust)
+
+Rust replacement for the Java `MoBeFileManager`. Drop a folder on the window,
+or pick one, and every file in its subfolders is moved up into that folder.
+Duplicate names get ` (1)`, ` (2)`, … before the extension, and the emptied
+subfolders go to the Recycle Bin.
+
+## Build and run (Windows)
+
+```
+cargo run --release
+```
+
+The program is written to `target\release\mobe_file_manager.exe`. Release
+builds open no console window. The colorful icon is built into the .exe
+(`build.rs`) and is also used for the window and the tray.
+
+* Closing the window hides it in the system tray. To bring it back,
+  left-click the tray icon or choose **Launch UI**. The tray menu also has
+  **Undo last run**. To quit, choose **Exit** (or **File → Exit**).
+* `mobe_file_manager.exe --tray` starts hidden in the tray. You could put a
+  shortcut with this flag in `shell:startup`.
+* `mobe_file_manager.exe "C:\Some\Folder"` pulls that folder right away. This
+  is what the Explorer right-click menu uses.
+* Only one copy of the app runs at a time. If it's already running (even
+  hidden in the tray), a new launch passes its folders to the running copy and
+  closes. That copy shows its window and does the work. Launching the app
+  again just brings the window back.
+
+## Menus
+
+**Options** (ticked boxes are saved between runs)
+
+| Option | What it does |
+|---|---|
+| Keep window on top | Like the Java version. |
+| Remove empty folders | Subfolders that end up empty are removed. When this is off, they are left in place. |
+| Remove duplicate files | A file with exactly the same content (compared byte for byte) as a file already in the folder is removed instead of being moved. |
+| Delete using the Recycle Bin | When this is off, duplicates and empty folders are deleted for good. |
+| Sort files into folders by type | After pulling, files go into Images, Music, Movies, Documents and Archives. The folders and file types can be edited. The next time the same folder is pulled, these folders are left alone. |
+| Enable Undo | Keeps the history of runs. |
+| Ask before moving more than N files | Shows a "Move 1,240 files from 85 folders into …?" check before big runs. N is 200 by default; change it in the settings window. |
+| Exit when finished | Closes the app after a run. This is handy with the right-click menu. |
+| Add to Explorer right-click menu | Right-click a folder, or the empty space inside one, and choose "Pull files up with MoBe". On Windows 11 it's under "Show more options". The menu is registered for the .exe's current location, so if you move the .exe, turn this off and on again. |
+
+**Options → Rename, sorting and log settings…**
+
+* **Add before / after the name** works on pulled-up files. `{folder}` becomes
+  the folder the file came from and `{n}` becomes 001, 002, … For example,
+  `{folder} - ` turns `Vacation\IMG_1.jpg` into `Vacation - IMG_1.jpg`.
+* **Sort by type**: the folder names and file types can be edited.
+* **Log files**: log moved and removed files, and errors, to
+  `%LOCALAPPDATA%\MoBeFileManager\logs\YYYY-MM-DD.log`.
+
+**Toolbar**
+
+* **Undo last** undoes the most recent run.
+* **History** lists the runs. **Undo selected** undoes any one of them.
+* While a run is working, a progress bar shows the files done so far, and
+  **Cancel** stops it. A canceled run can be undone like any other.
+
+The last 50 runs are saved in
+`%LOCALAPPDATA%\MoBeFileManager\history.json`, so Undo still works after the
+app is closed and opened again.
+
+`Thumbs.db`, `desktop.ini` and `.DS_Store` files are not pulled up. A folder
+that holds only these files counts as empty and is removed.
+
+Undo puts back:
+
+* moved, renamed and sorted files;
+* removed folders;
+* duplicates, if they went to the Recycle Bin.
+
+**Help → About** shows the version and a short how-to.
+
+## Not done yet
+
+The ToDo item "Check for application updates (GitHub)" needs a GitHub
+repository with releases to check against.
+
+## Code
+
+* `src/suction.rs` has the file logic and its tests (`cargo test`).
+* `src/app.rs` has the window, menus, history and settings windows.
+* `src/settings.rs` holds the saved options. `src/logfile.rs` writes the log
+  files, and `src/history.rs` saves the undo history.
+* `src/single_instance.rs` makes sure only one copy of the app runs. The
+  copies talk over a named pipe.
+* `src/tray.rs` is the tray icon and `src/context_menu.rs` is the Explorer
+  menu. Both are Windows only.
+* `assets/` has the icons. `assets/draw_icon.py` regenerates them
+  (`pip install cairocffi pillow`, then `python assets/draw_icon.py assets`).
