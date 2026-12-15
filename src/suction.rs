@@ -1368,7 +1368,9 @@ mod tests {
 
     #[test]
     fn what_undo_cannot_put_back_is_kept() {
-        let root = temp_root("undo_left");
+        // The app works with full paths; on Windows the temp folder can come as a
+        // short 8.3 path (C:\Users\RUNNER~1\...), so compare against the full one.
+        let root = validate(&temp_root("undo_left")).unwrap();
         touch(&root.join("sub/a.txt"), "a");
         touch(&root.join("sub/b.txt"), "b");
         let report = run_with(&root, &Options::default());
