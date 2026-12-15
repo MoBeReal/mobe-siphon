@@ -1,7 +1,8 @@
-# MoBe File Manager (Rust)
+# MoBe File Manager
 
-Rust replacement for the Java `MoBeFileManager`. Drop a folder on the window,
-or pick one, and every file in its subfolders is moved up into that folder.
+A small Windows app, written in Rust, that tidies up folders. Drop a folder on
+the window, or pick one, and every file in its subfolders is moved up into
+that folder.
 Duplicate names get ` (1)`, ` (2)`, … before the extension, and the emptied
 subfolders go to the Recycle Bin.
 
@@ -33,7 +34,7 @@ builds open no console window. The colorful icon is built into the .exe
 
 | Option | What it does |
 |---|---|
-| Keep window on top | Like the Java version. |
+| Keep window on top | Keeps the window above other windows. |
 | Remove empty folders | Subfolders that end up empty are removed. When this is off, they are left in place. |
 | Remove duplicate files | A file with exactly the same content (compared byte for byte) as a file already in the folder is removed instead of being moved. |
 | Delete using the Recycle Bin | When this is off, duplicates and empty folders are deleted for good. |

@@ -1,4 +1,4 @@
-//! System tray icon with "Launch UI" and "Exit", like SysTray.java.
+//! System tray icon with "Launch UI", "Undo last run" and "Exit".
 
 use std::sync::Arc;
 use std::sync::mpsc::Sender;

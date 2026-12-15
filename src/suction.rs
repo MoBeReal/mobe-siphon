@@ -1,6 +1,5 @@
 //! "Suction": pulls every file out of the subfolders of a folder and puts it
-//! directly in that folder. Port of `suction/Suction.java`, plus the options
-//! from `ToDo.java`:
+//! directly in that folder. Options:
 //!
 //! * remove duplicate files (same content as a file already in the folder);
 //! * remove empty folders, to the Recycle Bin or permanently;
@@ -8,8 +7,8 @@
 //! * sort the files into folders by type (Images, Music, Movies, ...);
 //! * undo all of the above.
 //!
-//! Fixes from the Java version: duplicate names use the *last* dot, files with
-//! no extension no longer crash, linked folders are not followed, drive roots
+//! Duplicate names get " (1)", " (2)", ... before the *last* dot, files with
+//! no extension are handled too, linked folders are not followed, drive roots
 //! and system folders are refused, and each run has its own undo record.
 
 use std::collections::{HashMap, HashSet};
@@ -135,7 +134,7 @@ pub trait Remover {
     fn recoverable(&self) -> bool;
 }
 
-/// Sends things to the Recycle Bin (what the Java version did).
+/// Sends things to the Recycle Bin (the default).
 pub struct RecycleBin;
 
 impl Remover for RecycleBin {
@@ -657,7 +656,7 @@ struct Entry {
     is_link: bool,
 }
 
-/// Lists a folder sorted by name so runs are predictable (Java used the OS order).
+/// Lists a folder sorted by name so runs are predictable (the OS order varies).
 fn sorted_entries(dir: &Path) -> std::io::Result<Vec<Entry>> {
     let mut out = Vec::new();
     for item in fs::read_dir(dir)? {
@@ -995,7 +994,7 @@ mod tests {
         rep
     }
 
-    /// Same layout as SuctionTest.java.
+    /// Root files plus two levels of subfolders with clashing names.
     #[test]
     fn pulls_files_renames_duplicates_and_removes_empty_folders() {
         let root = temp_root("layout");

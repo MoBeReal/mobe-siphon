@@ -21,7 +21,7 @@ use crate::{APP_NAME, StartArgs, WINDOW_ICON_PNG, decode_png};
 
 const MAX_LOG_LINES: usize = 20_000;
 
-/// Same format as the Java version: `yyyy/MM/dd HH:mm:ss message`.
+/// Log lines look like `yyyy/MM/dd HH:mm:ss message`.
 fn stamp(line: &str) -> String {
     format!(
         "{} {line}",
@@ -1158,7 +1158,7 @@ impl eframe::App for App {
             }
         }
 
-        // Closing the window hides it to the tray, like the Java HIDE_ON_CLOSE.
+        // Closing the window hides it to the tray instead of quitting.
         if ctx.input(|i| i.viewport().close_requested()) && self.has_tray() && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
