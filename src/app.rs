@@ -40,6 +40,8 @@ pub enum Msg {
     Log(Kind, String),
     /// One folder finished; its report is kept for undo.
     Finished(Report),
+    /// An undo couldn't put everything back; this part goes back in the history.
+    UndoLeft(HistoryEntry),
     Progress {
         done: usize,
         total: usize,
@@ -69,7 +71,7 @@ enum Job {
         recycle: bool,
         confirm_over: Option<usize>,
     },
-    Undo(Report),
+    Undo(HistoryEntry),
 }
 
 pub struct App {
@@ -338,8 +340,14 @@ impl App {
                         send(Msg::Finished(report));
                     }
                 }
-                Job::Undo(report) => {
-                    suction::undo(&report, &mut log);
+                Job::Undo(entry) => {
+                    let result = suction::undo(&entry.report, &mut log);
+                    if result.left.changed_anything() {
+                        send(Msg::UndoLeft(HistoryEntry {
+                            when: entry.when,
+                            report: result.left,
+                        }));
+                    }
                 }
             }
             send(Msg::JobDone);
@@ -393,7 +401,7 @@ impl App {
         if self.can_undo() && index < self.history.len() {
             let entry = self.history.remove(index);
             self.history_changed();
-            self.queue.push_back(Job::Undo(entry.report));
+            self.queue.push_back(Job::Undo(entry));
             self.start_next(ctx);
         }
     }
@@ -1197,6 +1205,12 @@ impl eframe::App for App {
                 Msg::Confirm(req) => {
                     self.show_window(ctx);
                     self.confirm = Some(req);
+                }
+                Msg::UndoLeft(entry) => {
+                    self.history.push(entry);
+                    // Back in its place by date ("YYYY-MM-DD HH:MM" sorts in time order).
+                    self.history.sort_by(|a, b| a.when.cmp(&b.when));
+                    self.history_changed();
                 }
                 Msg::Finished(report) => {
                     if self.settings.enable_undo && report.changed_anything() {

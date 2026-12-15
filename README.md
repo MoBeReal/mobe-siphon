@@ -36,7 +36,7 @@ builds open no console window. The colorful icon is built into the .exe
 |---|---|
 | Keep window on top | Keeps the window above other windows. |
 | Remove empty folders | Subfolders that end up empty are removed. When this is off, they are left in place. |
-| Duplicate files | What to do when a file has exactly the same content (compared byte for byte, whatever its name) as a file already in the folder. **Don't check**: the files are moved as usual. **Remove the extra copies**: the copy is removed instead of moved. **Keep all, add _DUPLICATE to their names**: every copy is kept and gets `_DUPLICATE` before its extension, including the one that was already there (`photo.jpg` → `photo_DUPLICATE.jpg`, `photo_DUPLICATE (1).jpg`, …). |
+| Duplicate files | What to do when a file has exactly the same content (compared byte for byte, whatever its name) as a file already in the folder. **Don't check**: the files are moved as usual. **Remove the extra copies**: the copy is removed instead of moved. **Keep all, add _DUPLICATE to their names**: every copy is kept and gets `_DUPLICATE` before its extension, including the one that was already there (`photo.jpg` → `photo_DUPLICATE.jpg`, `photo_DUPLICATE (1).jpg`, …). Identical files that were both already in the folder are marked too. (Remove mode never deletes files that were already in the folder.) |
 | Delete using the Recycle Bin | When this is off, duplicates and empty folders are deleted for good. |
 | Sort files into folders by type | After pulling, files go into Images, Music, Movies, Documents and Archives. The folders and file types can be edited. The next time the same folder is pulled, these folders are left alone. |
 | Enable Undo | Keeps the history of runs. |
@@ -76,6 +76,10 @@ Undo puts back:
 * moved, renamed and sorted files;
 * removed folders;
 * duplicates, if they went to the Recycle Bin.
+
+If something can't be put back (for example, another program moved a file
+since), the log says which file and why, and that part stays in the history
+as "not put back yet". Fix the cause and undo it again, or remove it with ✖.
 
 **Help → About** shows the version and a short how-to. **Help → Project page
 on GitHub** opens the repository.

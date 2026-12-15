@@ -27,6 +27,15 @@ impl HistoryEntry {
 
     pub fn label(&self) -> String {
         let r = &self.report;
+        if r.partial {
+            let name = r
+                .root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let n = r.moves.len() + r.duplicates.len();
+            return format!("{}  {}  ({n} item(s) not put back yet)", self.when, name);
+        }
         let name = r
             .root
             .file_name()

@@ -222,12 +222,14 @@ pub struct Report {
     pub errors: usize,
     /// The run was stopped with Cancel before the end.
     pub canceled: bool,
+    /// What was left after an undo that didn't fully work.
+    pub partial: bool,
 }
 
 impl Report {
     /// Files pulled up out of subfolders.
     pub fn pulled(&self) -> usize {
-        self.moves.len() - self.sorted - self.renamed
+        self.moves.len().saturating_sub(self.sorted + self.renamed)
     }
 
     pub fn changed_anything(&self) -> bool {
@@ -408,9 +410,19 @@ impl Run<'_, '_> {
 
         if self.opts.duplicates != Duplicates::Keep {
             for e in entries.iter().filter(|e| !e.is_dir && !e.is_link) {
-                if let Ok(m) = fs::metadata(&e.path) {
-                    self.sizes.entry(m.len()).or_default().push(e.path.clone());
+                let Ok(m) = fs::metadata(&e.path) else {
+                    continue;
+                };
+                let mut path = e.path.clone();
+                // Mark mode also tags copies that were both already in the folder.
+                // (Remove mode never deletes files that were already there.)
+                if self.opts.duplicates == Duplicates::Mark
+                    && let Some(original) = self.find_duplicate(&path, m.len())
+                {
+                    self.mark_existing(&original, m.len());
+                    path = self.mark_existing(&path, m.len()).unwrap_or(path);
                 }
+                self.sizes.entry(m.len()).or_default().push(path);
             }
         }
 
@@ -584,24 +596,24 @@ impl Run<'_, '_> {
     }
 
     /// Adds `_DUPLICATE` to a file already in the folder, unless it has it.
-    fn mark_existing(&mut self, path: &Path, size: u64) {
-        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-            return;
-        };
+    /// Returns where the file is now (None if it couldn't be renamed).
+    fn mark_existing(&mut self, path: &Path, size: u64) -> Option<PathBuf> {
+        let name = path.file_name()?.to_string_lossy().into_owned();
         if has_tag(&name) {
-            return;
+            return Some(path.to_path_buf());
         }
-        let Some(dir) = path.parent() else { return };
-        let target = free_target(dir, &with_tag(&name));
-        if self.move_file_as("Marked as duplicate", path, &target) {
-            self.report.renamed += 1;
-            self.report.marked += 1;
-            if let Some(list) = self.sizes.get_mut(&size)
-                && let Some(entry) = list.iter_mut().find(|p| p.as_path() == path)
-            {
-                *entry = target;
-            }
+        let target = free_target(path.parent()?, &with_tag(&name));
+        if !self.move_file_as("Marked as duplicate", path, &target) {
+            return None;
         }
+        self.report.renamed += 1;
+        self.report.marked += 1;
+        if let Some(list) = self.sizes.get_mut(&size)
+            && let Some(entry) = list.iter_mut().find(|p| p.as_path() == path)
+        {
+            *entry = target.clone();
+        }
+        Some(target)
     }
 
     /// A file already in the folder with exactly the same content, if any.
@@ -843,30 +855,68 @@ fn free_target(dir: &Path, name: &str) -> PathBuf {
         .expect("a free name exists")
 }
 
+/// What an undo achieved.
+#[derive(Debug)]
+pub struct Undone {
+    /// Number of things that went wrong (each is also in the log).
+    #[allow(dead_code)] // the app shows the log; the tests check this
+    pub errors: usize,
+    /// The parts that could not be put back (empty if everything worked), so
+    /// they can stay in the history and be tried again later.
+    pub left: Report,
+}
+
 /// Puts everything back: files moved, sorted or removed as duplicates, and
-/// removed folders. Returns the number of errors.
-pub fn undo(report: &Report, log: &mut Log) -> usize {
+/// removed folders.
+pub fn undo(report: &Report, log: &mut Log) -> Undone {
     log(Kind::Info, format!("Undo: {}", display(&report.root)));
     let mut errors = 0;
     let mut fail = |log: &mut Log, s: String| {
         errors += 1;
         log(Kind::Error, format!("ERROR: {s}"));
     };
+    let mut left = Report {
+        root: report.root.clone(),
+        partial: true,
+        ..Default::default()
+    };
 
     // Recreate removed folders first (including ones that held no files).
     for dir in report.removed_dirs.iter().rev() {
         if let Err(e) = fs::create_dir_all(dir) {
-            fail(log, format!("could not recreate {}: {e}", display(dir)));
+            fail(
+                log,
+                format!("could not recreate the folder {}: {e}", display(dir)),
+            );
+            left.removed_dirs.insert(0, dir.clone());
         }
     }
 
     let (mut undone, mut restored) = (0, 0);
     for m in report.moves.iter().rev() {
+        if m.to.symlink_metadata().is_err() {
+            fail(
+                log,
+                format!(
+                    "{} is no longer where MoBe put it (it was moved, renamed or deleted since), \
+                     so it can't be put back to {}.",
+                    display(&m.to),
+                    display(&m.from)
+                ),
+            );
+            left.moves.insert(0, m.clone());
+            continue;
+        }
         if m.from.symlink_metadata().is_ok() {
             fail(
                 log,
-                format!("{} already exists, not restored.", display(&m.from)),
+                format!(
+                    "{} already exists, so {} was left where it is.",
+                    display(&m.from),
+                    display(&m.to)
+                ),
             );
+            left.moves.insert(0, m.clone());
             continue;
         }
         if let Some(parent) = m.from.parent() {
@@ -880,13 +930,17 @@ pub fn undo(report: &Report, log: &mut Log) -> usize {
                     format!("Restored: {}  ->  {}", display(&m.to), display(&m.from)),
                 );
             }
-            Err(e) => fail(log, format!("could not restore {}: {e}", display(&m.to))),
+            Err(e) => {
+                fail(log, format!("could not put {} back: {e}", display(&m.to)));
+                left.moves.insert(0, m.clone());
+            }
         }
     }
 
     let mut to_restore = Vec::new();
     for d in &report.duplicates {
         if !d.recycled {
+            // Nothing can ever bring it back, so it is not kept for later.
             fail(
                 log,
                 format!(
@@ -898,10 +952,11 @@ pub fn undo(report: &Report, log: &mut Log) -> usize {
             fail(
                 log,
                 format!(
-                    "{} already exists, duplicate not restored.",
+                    "{} already exists, so its duplicate stays in the Recycle Bin.",
                     display(&d.path)
                 ),
             );
+            left.duplicates.push(d.clone());
         } else {
             to_restore.push(d.path.clone());
         }
@@ -916,13 +971,19 @@ pub fn undo(report: &Report, log: &mut Log) -> usize {
                         format!("Restored from the Recycle Bin: {}", display(&path)),
                     );
                 }
-                Err(e) => fail(
-                    log,
-                    format!(
-                        "could not restore {} from the Recycle Bin: {e}",
-                        display(&path)
-                    ),
-                ),
+                Err(e) => {
+                    fail(
+                        log,
+                        format!(
+                            "could not restore {} from the Recycle Bin: {e}",
+                            display(&path)
+                        ),
+                    );
+                    left.duplicates.push(Duplicate {
+                        path,
+                        recycled: true,
+                    });
+                }
             }
         }
     }
@@ -931,13 +992,24 @@ pub fn undo(report: &Report, log: &mut Log) -> usize {
     for dir in report.created_dirs.iter().rev() {
         let _ = fs::remove_dir(dir);
     }
+    if !left.moves.is_empty() {
+        left.created_dirs = report.created_dirs.clone();
+    }
 
     let mut summary = format!("Undo done: {undone} move(s) undone");
     if !report.duplicates.is_empty() {
         summary += &format!(", {restored} duplicate(s) restored");
     }
     log(Kind::Info, format!("{summary}, {errors} error(s)."));
-    errors
+    if left.changed_anything() {
+        log(
+            Kind::Info,
+            "What couldn't be put back stays in the history: fix the cause (for example, \
+             move the file back) and undo it again, or remove it from the history with ✖."
+                .into(),
+        );
+    }
+    Undone { errors, left }
 }
 
 /// Restores files from the Recycle Bin. The bin is read only once, however
@@ -1145,7 +1217,7 @@ mod tests {
             "s2s1"
         );
 
-        assert_eq!(undo(&report, &mut quiet()), 0);
+        assert_eq!(undo(&report, &mut quiet()).errors, 0);
         assert_eq!(
             names(&root),
             vec![
@@ -1204,7 +1276,7 @@ mod tests {
             "different!"
         );
         // Permanently deleted duplicates cannot come back; the rest does.
-        assert_eq!(undo(&report, &mut quiet()), 3);
+        assert_eq!(undo(&report, &mut quiet()).errors, 3);
         assert!(root.join("b/photo.jpg").is_file() && root.join("b/new.txt").is_file());
         fs::remove_dir_all(&root).unwrap();
     }
@@ -1237,9 +1309,89 @@ mod tests {
         assert_eq!((report.marked, report.renamed, report.pulled()), (5, 2, 5));
         assert!(report.duplicates.is_empty());
 
-        assert_eq!(undo(&report, &mut quiet()), 0);
+        assert_eq!(undo(&report, &mut quiet()).errors, 0);
         assert_eq!(names(&root), vec!["a", "b", "c", "d", "e", "photo.jpg"]);
         assert_eq!(names(&root.join("e")), vec!["x.txt"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn marks_copies_that_were_both_already_in_the_folder() {
+        let root = temp_root("mark_root");
+        touch(&root.join("a.jpg"), "same");
+        touch(&root.join("b.jpg"), "same");
+        touch(&root.join("c_DUPLICATE.jpg"), "same"); // tagged by an earlier run
+        touch(&root.join("d.jpg"), "diff");
+        touch(&root.join("sub/e.jpg"), "same");
+        let report = run_with(
+            &root,
+            &Options {
+                duplicates: Duplicates::Mark,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            names(&root),
+            vec![
+                "a_DUPLICATE.jpg",
+                "b_DUPLICATE.jpg",
+                "c_DUPLICATE.jpg",
+                "d.jpg",
+                "e_DUPLICATE.jpg"
+            ]
+        );
+        assert_eq!((report.marked, report.renamed, report.pulled()), (3, 2, 1));
+        assert_eq!(undo(&report, &mut quiet()).errors, 0);
+        assert_eq!(
+            names(&root),
+            vec!["a.jpg", "b.jpg", "c_DUPLICATE.jpg", "d.jpg", "sub"]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn remove_mode_never_deletes_files_already_in_the_folder() {
+        let root = temp_root("remove_root");
+        touch(&root.join("a.jpg"), "same");
+        touch(&root.join("b.jpg"), "same");
+        let report = run_with(
+            &root,
+            &Options {
+                duplicates: Duplicates::Remove,
+                ..Default::default()
+            },
+        );
+        assert!(report.duplicates.is_empty());
+        assert_eq!(names(&root), vec!["a.jpg", "b.jpg"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn what_undo_cannot_put_back_is_kept() {
+        let root = temp_root("undo_left");
+        touch(&root.join("sub/a.txt"), "a");
+        touch(&root.join("sub/b.txt"), "b");
+        let report = run_with(&root, &Options::default());
+        // Something else moves one of the files away before the undo.
+        fs::rename(root.join("b.txt"), root.join("elsewhere.txt")).unwrap();
+        let mut lines = Vec::new();
+        let result = undo(&report, &mut |_, l| lines.push(l));
+        assert_eq!(result.errors, 1);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("is no longer where MoBe put it")),
+            "{lines:#?}"
+        );
+        assert!(root.join("sub/a.txt").is_file());
+        assert!(result.left.partial);
+        assert_eq!(result.left.moves.len(), 1);
+        assert_eq!(result.left.moves[0].to, root.join("b.txt"));
+        // Put it back by hand, then the kept part can be undone.
+        fs::rename(root.join("elsewhere.txt"), root.join("b.txt")).unwrap();
+        let again = undo(&result.left, &mut quiet());
+        assert_eq!((again.errors, again.left.changed_anything()), (0, false));
+        assert_eq!(names(&root.join("sub")), vec!["a.txt", "b.txt"]);
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1295,7 +1447,7 @@ mod tests {
         assert_eq!(report.sorted, 2);
         assert_eq!(report.created_dirs.len(), 1); // Images already existed
 
-        assert_eq!(undo(&report, &mut quiet()), 0);
+        assert_eq!(undo(&report, &mut quiet()).errors, 0);
         assert_eq!(names(&root), vec!["Images", "a.JPG", "sub"]);
         assert_eq!(names(&root.join("sub")), vec!["b.mp3", "c.xyz"]);
         fs::remove_dir_all(&root).unwrap();
@@ -1338,7 +1490,7 @@ mod tests {
         let report = run(&root, &opts, &mut RecycleBin, &mut hooks);
         assert_eq!((report.errors, report.duplicates.len()), (0, 2));
         assert!(!root.join("sub").exists());
-        assert_eq!(undo(&report, &mut quiet()), 0);
+        assert_eq!(undo(&report, &mut quiet()).errors, 0);
         assert_eq!(
             fs::read_to_string(root.join("sub/x copy.txt")).unwrap(),
             "dup"
@@ -1450,7 +1602,7 @@ mod tests {
         assert_eq!(report.moves.len(), 3);
         assert_eq!(progress, vec![1, 2, 3]);
         assert!(root.join("sub").is_dir()); // not removed: it still has files
-        assert_eq!(undo(&report, &mut quiet()), 0);
+        assert_eq!(undo(&report, &mut quiet()).errors, 0);
         assert_eq!(names(&root.join("sub")).len(), 10);
         fs::remove_dir_all(&root).unwrap();
     }

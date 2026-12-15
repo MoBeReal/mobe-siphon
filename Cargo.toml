@@ -1,6 +1,6 @@
 [package]
 name = "mobe_file_manager"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 description = "MoBe File Manager - pulls files out of subfolders into the parent folder"
 repository = "https://github.com/MoBeReal/mobe-file-manager"
