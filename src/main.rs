@@ -21,6 +21,7 @@ mod logfile;
 mod settings;
 mod single_instance;
 mod suction;
+mod update;
 
 #[cfg(windows)]
 mod context_menu;

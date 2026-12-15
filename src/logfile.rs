@@ -56,11 +56,20 @@ impl LogFile {
 /// Opens a folder in Explorer (or the file manager elsewhere).
 pub fn open_folder(dir: &std::path::Path) {
     let _ = fs::create_dir_all(dir);
+    open(dir.as_os_str());
+}
+
+/// Opens a web page in the default browser.
+pub fn open_url(url: &str) {
+    open(std::ffi::OsStr::new(url));
+}
+
+fn open(target: &std::ffi::OsStr) {
     #[cfg(windows)]
     let program = "explorer";
     #[cfg(target_os = "macos")]
     let program = "open";
     #[cfg(not(any(windows, target_os = "macos")))]
     let program = "xdg-open";
-    let _ = std::process::Command::new(program).arg(dir).spawn();
+    let _ = std::process::Command::new(program).arg(target).spawn();
 }

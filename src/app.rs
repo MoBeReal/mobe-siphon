@@ -16,6 +16,7 @@ use crate::logfile::{self, LogFile};
 use crate::settings::Settings;
 use crate::single_instance::{self, Request};
 use crate::suction::{self, Hooks, Kind, Options, Report, Scan, default_categories};
+use crate::update::{self, Outcome, Release};
 use crate::{APP_NAME, StartArgs, WINDOW_ICON_PNG, decode_png};
 
 const MAX_LOG_LINES: usize = 20_000;
@@ -54,6 +55,11 @@ pub enum Msg {
     UndoLast,
     #[cfg_attr(not(windows), allow(dead_code))]
     Exit,
+    /// Answer from GitHub; `manual` when asked for in the Help menu.
+    Update {
+        manual: bool,
+        result: Result<Outcome, String>,
+    },
 }
 
 enum Job {
@@ -85,6 +91,11 @@ pub struct App {
     start_hidden: bool,
     quitting: bool,
     icon: Option<egui::TextureHandle>,
+    /// A newer version to announce.
+    update: Option<Release>,
+    /// A short answer to "Check for updates" (up to date, error...).
+    update_note: Option<String>,
+    checking_update: bool,
     #[cfg(windows)]
     tray: Option<crate::tray::Tray>,
     #[cfg(windows)]
@@ -143,6 +154,9 @@ impl App {
             start_hidden: false,
             quitting: false,
             icon: None,
+            update: None,
+            update_note: None,
+            checking_update: false,
             #[cfg(windows)]
             tray,
             #[cfg(windows)]
@@ -438,6 +452,8 @@ impl App {
                 }
                 let s = &mut self.settings;
                 ui.checkbox(&mut s.exit_when_finished, "Exit when finished");
+                ui.checkbox(&mut s.check_updates, "Check for updates at startup")
+                    .on_hover_text("Once a day, asks GitHub whether a newer version is out. Nothing is installed without you.");
                 #[cfg(windows)]
                 {
                     let mut on = self.context_menu;
@@ -465,6 +481,16 @@ impl App {
             });
 
             ui.menu_button("Help", |ui| {
+                let label = if self.checking_update { "Checking for updates…" } else { "Check for updates" };
+                if ui.add_enabled(!self.checking_update, egui::Button::new(label)).clicked() {
+                    self.check_for_updates(&ctx, true);
+                    ui.close();
+                }
+                if ui.button("Project page on GitHub").clicked() {
+                    logfile::open_url(&format!("https://github.com/{}", update::REPO));
+                    ui.close();
+                }
+                ui.separator();
                 if ui.button("About MoBe File Manager").clicked() {
                     self.show_about = true;
                     ui.close();
@@ -890,6 +916,167 @@ impl App {
     }
 }
 
+impl App {
+    /// Asks GitHub for the latest version on a background thread.
+    fn check_for_updates(&mut self, ctx: &egui::Context, manual: bool) {
+        if self.checking_update {
+            return;
+        }
+        self.checking_update = true;
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Update {
+                manual,
+                result: update::check(),
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn update_finished(
+        &mut self,
+        ctx: &egui::Context,
+        manual: bool,
+        result: Result<Outcome, String>,
+    ) {
+        self.checking_update = false;
+        match result {
+            Ok(Outcome::Newer(release)) => {
+                if manual || release.version != self.settings.skipped_version {
+                    self.push(
+                        Kind::Info,
+                        format!(
+                            "Version {} is available (you have {}).",
+                            release.version,
+                            update::CURRENT
+                        ),
+                    );
+                    if manual {
+                        self.show_window(ctx);
+                    }
+                    self.update = Some(release);
+                }
+            }
+            Ok(Outcome::UpToDate { latest }) if manual => {
+                self.update_note = Some(if latest == update::CURRENT {
+                    format!("You have the latest version ({}).", update::CURRENT)
+                } else {
+                    format!(
+                        "You have version {}; the latest release is {latest}.",
+                        update::CURRENT
+                    )
+                });
+            }
+            Ok(Outcome::NoReleases) if manual => {
+                self.update_note = Some(
+                    "No releases were found on GitHub. Either none has been published yet, or the repository is private \
+                     (the update check only works for public repositories)."
+                        .into(),
+                );
+            }
+            Err(e) if manual => {
+                self.update_note = Some(format!("The update check didn't work: {e}"))
+            }
+            Err(e) => self.push(
+                Kind::Info,
+                format!("Automatic update check didn't work: {e}"),
+            ),
+            Ok(_) => {}
+        }
+    }
+
+    /// "Version 0.5.0 is available" with the release notes.
+    fn update_window(&mut self, ctx: &egui::Context) {
+        if let Some(note) = &self.update_note {
+            let mut close = false;
+            egui::Modal::new(egui::Id::unique("update-note")).show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.heading("Check for updates");
+                ui.add_space(6.0);
+                ui.label(note);
+                ui.add_space(10.0);
+                if ui.button("OK").clicked()
+                    || ui.input(|i| {
+                        i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter)
+                    })
+                {
+                    close = true;
+                }
+            });
+            if close {
+                self.update_note = None;
+            }
+        }
+
+        let Some(release) = &self.update else { return };
+        let mut open = true;
+        let mut action = None;
+        egui::Window::new("Update available").anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.heading(format!("Version {} is available", release.version));
+            ui.label(format!("You have version {}.", update::CURRENT));
+            if release.title != format!("v{}", release.version) {
+                ui.label(RichText::new(&release.title).strong());
+            }
+            if !release.notes.trim().is_empty() {
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                    ui.label(plain_notes(&release.notes));
+                });
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let download = ui.add_enabled(release.download_url.is_some(), egui::Button::new(RichText::new("Download").strong()));
+                if download.on_hover_text("Downloads the new .exe in your browser").on_disabled_hover_text("No .exe is attached to this release").clicked() {
+                    action = Some("download");
+                }
+                if ui.button("Release page").clicked() {
+                    action = Some("page");
+                }
+                if ui.button("Skip this version").on_hover_text("Don't announce this version again").clicked() {
+                    action = Some("skip");
+                }
+                if ui.button("Later").clicked() {
+                    action = Some("later");
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(RichText::new("Close the app (tray icon → Exit) and replace the old .exe with the new one.").weak());
+        });
+        match action {
+            Some("download") => {
+                if let Some(url) = &release.download_url {
+                    logfile::open_url(url);
+                }
+            }
+            Some("page") => logfile::open_url(&release.page_url),
+            Some("skip") => {
+                self.settings.skipped_version = release.version.clone();
+                self.update = None;
+            }
+            Some(_) => self.update = None,
+            None if !open => self.update = None,
+            None => {}
+        }
+    }
+}
+
+/// Release notes are written in Markdown; show them as plain text.
+fn plain_notes(md: &str) -> String {
+    let lines = md.trim().lines().map(|line| {
+        let line = line.trim_end().replace("**", "").replace('`', "");
+        let text = line.trim_start();
+        if text.starts_with('#') {
+            text.trim_start_matches('#').trim().to_string()
+        } else if let Some(item) = text.strip_prefix("- ").or_else(|| text.strip_prefix("* ")) {
+            format!("• {item}")
+        } else {
+            line
+        }
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
 /// What IMG_1.jpg from the Vacation folder would be called.
 fn rename_example(prefix: &str, suffix: &str) -> String {
     let fill =
@@ -915,6 +1102,11 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if std::mem::take(&mut self.first_frame) {
             self.apply_window_level(ctx);
+            let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+            if self.settings.check_updates && self.settings.last_update_check != today {
+                self.settings.last_update_check = today;
+                self.check_for_updates(ctx, false);
+            }
             if self.start_hidden {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
@@ -962,6 +1154,7 @@ impl eframe::App for App {
                     }
                 }
                 Msg::Exit => self.exit(ctx),
+                Msg::Update { manual, result } => self.update_finished(ctx, manual, result),
             }
         }
 
@@ -1017,6 +1210,7 @@ impl eframe::App for App {
             self.about_window(&ctx);
         }
         self.confirm_window(&ctx);
+        self.update_window(&ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -1026,6 +1220,14 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn notes_become_plain_text() {
+        assert_eq!(
+            super::plain_notes("## What's new\n- **Faster** check\n"),
+            "What's new\n• Faster check"
+        );
+    }
+
     #[test]
     fn groups_digits() {
         assert_eq!(super::group_digits(7), "7");

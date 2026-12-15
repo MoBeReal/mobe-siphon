@@ -22,6 +22,12 @@ pub struct Settings {
     pub suffix: String,
     pub sort_enabled: bool,
     pub categories: Vec<Category>,
+    /// Look for a new version on GitHub when the app starts (once a day).
+    pub check_updates: bool,
+    /// Day of the last automatic check, "YYYY-MM-DD".
+    pub last_update_check: String,
+    /// A version the user chose to skip; not announced again.
+    pub skipped_version: String,
 }
 
 impl Default for Settings {
@@ -41,6 +47,9 @@ impl Default for Settings {
             suffix: String::new(),
             sort_enabled: false,
             categories: default_categories(),
+            check_updates: true,
+            last_update_check: String::new(),
+            skipped_version: String::new(),
         }
     }
 }

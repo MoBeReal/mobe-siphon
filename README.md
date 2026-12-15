@@ -40,6 +40,7 @@ builds open no console window. The colorful icon is built into the .exe
 | Sort files into folders by type | After pulling, files go into Images, Music, Movies, Documents and Archives. The folders and file types can be edited. The next time the same folder is pulled, these folders are left alone. |
 | Enable Undo | Keeps the history of runs. |
 | Ask before moving more than N files | Shows a "Move 1,240 files from 85 folders into …?" check before big runs. N is 200 by default; change it in the settings window. |
+| Check for updates at startup | Once a day, asks GitHub whether a newer release exists and offers to download it. Nothing is installed automatically. You can also check any time with **Help → Check for updates**. |
 | Exit when finished | Closes the app after a run. This is handy with the right-click menu. |
 | Add to Explorer right-click menu | Right-click a folder, or the empty space inside one, and choose "Pull files up with MoBe". On Windows 11 it's under "Show more options". The menu is registered for the .exe's current location, so if you move the .exe, turn this off and on again. |
 
@@ -72,12 +73,35 @@ Undo puts back:
 * removed folders;
 * duplicates, if they went to the Recycle Bin.
 
-**Help → About** shows the version and a short how-to.
+**Help → About** shows the version and a short how-to. **Help → Project page
+on GitHub** opens the repository.
 
-## Not done yet
+## Publishing a new version
 
-The ToDo item "Check for application updates (GitHub)" needs a GitHub
-repository with releases to check against.
+GitHub builds and tests the app on Windows every time you push (see the
+**Actions** tab). To publish a release that "Check for updates" will find:
+
+1. Change `version` in `Cargo.toml`, for example to `0.5.0`, and run
+   `cargo build` so `Cargo.lock` picks up the new version.
+2. Commit and push:
+   ```
+   git commit -am "Version 0.5.0"
+   git push
+   ```
+3. Tag the version and push the tag:
+   ```
+   git tag v0.5.0
+   git push origin v0.5.0
+   ```
+
+GitHub then builds the .exe and publishes a release named after the tag, with
+`MoBeFileManager-v0.5.0-windows-x64.exe` attached and notes listing the
+changes. The build stops if the tag doesn't match the version in `Cargo.toml`.
+You can edit the release notes on GitHub afterwards; the app shows them in its
+"Update available" window.
+
+The update check asks GitHub without signing in, so it only works while the
+repository is **public**.
 
 ## Code
 
@@ -87,6 +111,8 @@ repository with releases to check against.
   files, and `src/history.rs` saves the undo history.
 * `src/single_instance.rs` makes sure only one copy of the app runs. The
   copies talk over a named pipe.
+* `src/update.rs` checks GitHub for a newer release.
+* `.github/workflows/build.yml` is the automatic Windows build and release.
 * `src/tray.rs` is the tray icon and `src/context_menu.rs` is the Explorer
   menu. Both are Windows only.
 * `assets/` has the icons. `assets/draw_icon.py` regenerates them
