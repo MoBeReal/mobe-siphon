@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::suction::{Category, Options, default_categories};
+use crate::suction::{Category, Duplicates, Options, default_categories};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -10,6 +10,11 @@ pub struct Settings {
     pub always_on_top: bool,
     pub remove_empty_dirs: bool,
     pub use_recycle_bin: bool,
+    /// What to do with files whose content is the same as one already there.
+    pub duplicates: Duplicates,
+    /// Setting from version 0.4 and earlier, read once and turned into
+    /// `duplicates` by [`Settings::upgrade`].
+    #[serde(skip_serializing)]
     pub remove_duplicates: bool,
     pub enable_undo: bool,
     pub exit_when_finished: bool,
@@ -36,6 +41,7 @@ impl Default for Settings {
             always_on_top: true,
             remove_empty_dirs: true,
             use_recycle_bin: true,
+            duplicates: Duplicates::Keep,
             remove_duplicates: false,
             enable_undo: true,
             exit_when_finished: false,
@@ -55,13 +61,40 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Brings settings saved by an older version up to date.
+    pub fn upgrade(mut self) -> Self {
+        if std::mem::take(&mut self.remove_duplicates) && self.duplicates == Duplicates::Keep {
+            self.duplicates = Duplicates::Remove;
+        }
+        self
+    }
+
     pub fn options(&self) -> Options {
         Options {
             remove_empty_dirs: self.remove_empty_dirs,
-            remove_duplicates: self.remove_duplicates,
+            duplicates: self.duplicates,
             prefix: self.prefix.clone(),
             suffix: self.suffix.clone(),
             sort: self.sort_enabled.then(|| self.categories.clone()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_remove_duplicates_setting_is_carried_over() {
+        let old: Settings = serde_json::from_str(r#"{"remove_duplicates": true}"#).unwrap();
+        let s = old.upgrade();
+        assert_eq!(s.duplicates, Duplicates::Remove);
+        assert!(
+            !serde_json::to_string(&s)
+                .unwrap()
+                .contains("remove_duplicates")
+        );
+        let new: Settings = serde_json::from_str(r#"{"duplicates": "Mark"}"#).unwrap();
+        assert_eq!(new.upgrade().duplicates, Duplicates::Mark);
     }
 }

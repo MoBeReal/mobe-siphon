@@ -36,7 +36,7 @@ builds open no console window. The colorful icon is built into the .exe
 |---|---|
 | Keep window on top | Keeps the window above other windows. |
 | Remove empty folders | Subfolders that end up empty are removed. When this is off, they are left in place. |
-| Remove duplicate files | A file with exactly the same content (compared byte for byte) as a file already in the folder is removed instead of being moved. |
+| Duplicate files | What to do when a file has exactly the same content (compared byte for byte, whatever its name) as a file already in the folder. **Don't check**: the files are moved as usual. **Remove the extra copies**: the copy is removed instead of moved. **Keep all, add _DUPLICATE to their names**: every copy is kept and gets `_DUPLICATE` before its extension, including the one that was already there (`photo.jpg` → `photo_DUPLICATE.jpg`, `photo_DUPLICATE (1).jpg`, …). |
 | Delete using the Recycle Bin | When this is off, duplicates and empty folders are deleted for good. |
 | Sort files into folders by type | After pulling, files go into Images, Music, Movies, Documents and Archives. The folders and file types can be edited. The next time the same folder is pulled, these folders are left alone. |
 | Enable Undo | Keeps the history of runs. |
@@ -58,6 +58,9 @@ builds open no console window. The colorful icon is built into the .exe
 
 * **Undo last** undoes the most recent run.
 * **History** lists the runs. **Undo selected** undoes any one of them.
+  Each run in the list has a ✖ button that removes it from the history, and
+  **Clear history…** at the bottom forgets them all. Your files are not
+  changed; those runs just can't be undone anymore.
 * While a run is working, a progress bar shows the files done so far, and
   **Cancel** stops it. A canceled run can be undone like any other.
 

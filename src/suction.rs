@@ -1,7 +1,8 @@
 //! "Suction": pulls every file out of the subfolders of a folder and puts it
 //! directly in that folder. Options:
 //!
-//! * remove duplicate files (same content as a file already in the folder);
+//! * remove duplicate files (same content as a file already in the folder), or
+//!   mark every copy by adding `_DUPLICATE` to its name;
 //! * remove empty folders, to the Recycle Bin or permanently;
 //! * add text before/after the names of the files that are pulled up;
 //! * sort the files into folders by type (Images, Music, Movies, ...);
@@ -75,11 +76,27 @@ pub fn default_categories() -> Vec<Category> {
     ]
 }
 
+/// What to do with a file whose content is exactly the same as a file
+/// already in the folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Duplicates {
+    /// Don't compare contents; same names just get (1), (2)...
+    #[default]
+    Keep,
+    /// Remove the extra copy (Recycle Bin or for good).
+    Remove,
+    /// Keep every copy but add `_DUPLICATE` to all their names.
+    Mark,
+}
+
+/// Added to the names of duplicate files in [`Duplicates::Mark`] mode.
+pub const DUPLICATE_TAG: &str = "_DUPLICATE";
+
 /// The choices from the Options window that change what a run does.
 #[derive(Debug, Clone)]
 pub struct Options {
     pub remove_empty_dirs: bool,
-    pub remove_duplicates: bool,
+    pub duplicates: Duplicates,
     /// Added before / after the name of every file that is pulled up.
     /// `{folder}` is replaced by the name of the folder the file came from,
     /// `{n}` by a running number (001, 002, ...).
@@ -93,7 +110,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             remove_empty_dirs: true,
-            remove_duplicates: false,
+            duplicates: Duplicates::Keep,
             prefix: String::new(),
             suffix: String::new(),
             sort: None,
@@ -193,6 +210,10 @@ pub struct Report {
     /// Pulled-up files first, then sorted files, in the order they happened.
     pub moves: Vec<Move>,
     pub sorted: usize,
+    /// Files already in the folder that got `_DUPLICATE` added (also in `moves`).
+    pub renamed: usize,
+    /// Files that got `_DUPLICATE` added, counting both kinds.
+    pub marked: usize,
     pub duplicates: Vec<Duplicate>,
     /// Empty folders that were removed, deepest first.
     pub removed_dirs: Vec<PathBuf>,
@@ -204,6 +225,11 @@ pub struct Report {
 }
 
 impl Report {
+    /// Files pulled up out of subfolders.
+    pub fn pulled(&self) -> usize {
+        self.moves.len() - self.sorted - self.renamed
+    }
+
     pub fn changed_anything(&self) -> bool {
         !self.moves.is_empty() || !self.duplicates.is_empty() || !self.removed_dirs.is_empty()
     }
@@ -380,7 +406,7 @@ impl Run<'_, '_> {
 
         let skip = sorting_folder_names(self.opts);
 
-        if self.opts.remove_duplicates {
+        if self.opts.duplicates != Duplicates::Keep {
             for e in entries.iter().filter(|e| !e.is_dir && !e.is_link) {
                 if let Ok(m) = fs::metadata(&e.path) {
                     self.sizes.entry(m.len()).or_default().push(e.path.clone());
@@ -413,9 +439,15 @@ impl Run<'_, '_> {
         }
 
         let rep = &self.report;
-        let mut parts = vec![format!("{} file(s) moved", rep.moves.len() - rep.sorted)];
-        if self.opts.remove_duplicates {
-            parts.push(format!("{} duplicate(s) removed", rep.duplicates.len()));
+        let mut parts = vec![format!("{} file(s) moved", rep.pulled())];
+        match self.opts.duplicates {
+            Duplicates::Keep => {}
+            Duplicates::Remove => {
+                parts.push(format!("{} duplicate(s) removed", rep.duplicates.len()))
+            }
+            Duplicates::Mark => {
+                parts.push(format!("{} file(s) marked {DUPLICATE_TAG}", rep.marked))
+            }
         }
         if self.opts.remove_empty_dirs {
             parts.push(format!(
@@ -489,10 +521,15 @@ impl Run<'_, '_> {
 
     fn pull_file(&mut self, source: &Path) {
         let size = fs::symlink_metadata(source).map(|m| m.len()).ok();
+        let mode = self.opts.duplicates;
 
-        if self.opts.remove_duplicates
-            && let Some(size) = size
-            && let Some(original) = self.find_duplicate(source, size)
+        let original = match size {
+            Some(size) if mode != Duplicates::Keep => self.find_duplicate(source, size),
+            _ => None,
+        };
+
+        if let Some(original) = &original
+            && mode == Duplicates::Remove
         {
             match self.remover.remove(source) {
                 Ok(()) => {
@@ -507,7 +544,7 @@ impl Run<'_, '_> {
                         format!(
                             "Duplicate {how}: {}  (same as {})",
                             display(source),
-                            display(&original)
+                            display(original)
                         ),
                     );
                     self.report.duplicates.push(Duplicate {
@@ -523,15 +560,47 @@ impl Run<'_, '_> {
             return;
         }
 
-        let Some(name) = self.new_name(source) else {
+        let Some(mut name) = self.new_name(source) else {
             return;
         };
-        let target = free_target(self.root, &name);
-        if self.move_file(source, &target)
-            && self.opts.remove_duplicates
+        if let Some(original) = &original
             && let Some(size) = size
         {
-            self.sizes.entry(size).or_default().push(target);
+            // Mark mode: the copy already in the folder gets the tag too (once).
+            self.mark_existing(original, size);
+            name = with_tag(&name);
+        }
+        let target = free_target(self.root, &name);
+        if self.move_file(source, &target) {
+            if original.is_some() {
+                self.report.marked += 1;
+            }
+            if mode != Duplicates::Keep
+                && let Some(size) = size
+            {
+                self.sizes.entry(size).or_default().push(target);
+            }
+        }
+    }
+
+    /// Adds `_DUPLICATE` to a file already in the folder, unless it has it.
+    fn mark_existing(&mut self, path: &Path, size: u64) {
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            return;
+        };
+        if has_tag(&name) {
+            return;
+        }
+        let Some(dir) = path.parent() else { return };
+        let target = free_target(dir, &with_tag(&name));
+        if self.move_file_as("Marked as duplicate", path, &target) {
+            self.report.renamed += 1;
+            self.report.marked += 1;
+            if let Some(list) = self.sizes.get_mut(&size)
+                && let Some(entry) = list.iter_mut().find(|p| p.as_path() == path)
+            {
+                *entry = target;
+            }
         }
     }
 
@@ -576,6 +645,11 @@ impl Run<'_, '_> {
     }
 
     fn move_file(&mut self, source: &Path, target: &Path) -> bool {
+        self.move_file_as("Moved", source, target)
+    }
+
+    /// Moves (or renames) a file and records it for undo; `verb` starts the log line.
+    fn move_file_as(&mut self, verb: &str, source: &Path, target: &Path) -> bool {
         // fs::rename silently replaces an existing file, so free_target must have
         // found a free name; check again right before moving.
         if target.symlink_metadata().is_ok() {
@@ -586,7 +660,7 @@ impl Run<'_, '_> {
             Ok(()) => {
                 (self.hooks.log)(
                     Kind::Moved,
-                    format!("Moved: {}  ->  {}", display(source), display(target)),
+                    format!("{verb}: {}  ->  {}", display(source), display(target)),
                 );
                 self.report.moves.push(Move {
                     from: source.to_path_buf(),
@@ -708,6 +782,32 @@ fn read_full(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
         }
     }
     Ok(filled)
+}
+
+/// True if the name already carries `_DUPLICATE` (also "x_DUPLICATE (2).jpg").
+fn has_tag(name: &str) -> bool {
+    let (stem, _) = split_name(name);
+    let stem = match stem.rfind(" (") {
+        Some(i)
+            if stem.ends_with(')')
+                && stem[i + 2..stem.len() - 1]
+                    .chars()
+                    .all(|c| c.is_ascii_digit()) =>
+        {
+            &stem[..i]
+        }
+        _ => stem,
+    };
+    stem.to_uppercase().ends_with(DUPLICATE_TAG)
+}
+
+/// "photo.jpg" -> "photo_DUPLICATE.jpg" (unchanged if it already has the tag).
+fn with_tag(name: &str) -> String {
+    if has_tag(name) {
+        return name.to_string();
+    }
+    let (stem, ext) = split_name(name);
+    format!("{stem}{DUPLICATE_TAG}{ext}")
 }
 
 /// "photo.jpg" -> ("photo", ".jpg"); "README" -> ("README", ""); ".env" -> (".env", "").
@@ -1093,7 +1193,7 @@ mod tests {
         touch(&root.join("b/new.txt"), "new");
         touch(&root.join("c/new2.txt"), "new"); // duplicate of a file moved earlier in the run
         let opts = Options {
-            remove_duplicates: true,
+            duplicates: Duplicates::Remove,
             ..Default::default()
         };
         let report = run_with(&root, &opts);
@@ -1107,6 +1207,49 @@ mod tests {
         assert_eq!(undo(&report, &mut quiet()), 3);
         assert!(root.join("b/photo.jpg").is_file() && root.join("b/new.txt").is_file());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn marks_every_copy_of_a_duplicate() {
+        let root = temp_root("mark");
+        touch(&root.join("photo.jpg"), "same bytes");
+        touch(&root.join("a/photo.jpg"), "same bytes"); // same name and content
+        touch(&root.join("b/copy.jpg"), "same bytes"); // other name, same content
+        touch(&root.join("c/other.jpg"), "different!"); // same size, other content
+        touch(&root.join("d/x.txt"), "xx");
+        touch(&root.join("e/x.txt"), "xx"); // both copies come from subfolders
+        let opts = Options {
+            duplicates: Duplicates::Mark,
+            ..Default::default()
+        };
+        let report = run_with(&root, &opts);
+        assert_eq!(
+            names(&root),
+            vec![
+                "copy_DUPLICATE.jpg",
+                "other.jpg",
+                "photo_DUPLICATE (1).jpg",
+                "photo_DUPLICATE.jpg",
+                "x_DUPLICATE (1).txt",
+                "x_DUPLICATE.txt",
+            ]
+        );
+        assert_eq!((report.marked, report.renamed, report.pulled()), (5, 2, 5));
+        assert!(report.duplicates.is_empty());
+
+        assert_eq!(undo(&report, &mut quiet()), 0);
+        assert_eq!(names(&root), vec!["a", "b", "c", "d", "e", "photo.jpg"]);
+        assert_eq!(names(&root.join("e")), vec!["x.txt"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn duplicate_tag_is_added_once() {
+        assert_eq!(with_tag("a.jpg"), "a_DUPLICATE.jpg");
+        assert_eq!(with_tag("README"), "README_DUPLICATE");
+        assert_eq!(with_tag("a_DUPLICATE.jpg"), "a_DUPLICATE.jpg");
+        assert_eq!(with_tag("a_DUPLICATE (2).jpg"), "a_DUPLICATE (2).jpg");
+        assert_eq!(with_tag("a (2).jpg"), "a (2)_DUPLICATE.jpg");
     }
 
     #[test]
@@ -1182,7 +1325,7 @@ mod tests {
         touch(&root.join("sub/x copy.txt"), "dup");
         touch(&root.join("sub/deeper/x again.txt"), "dup");
         let opts = Options {
-            remove_duplicates: true,
+            duplicates: Duplicates::Remove,
             ..Default::default()
         };
         let root = validate(&root).unwrap();

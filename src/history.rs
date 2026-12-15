@@ -32,9 +32,12 @@ impl HistoryEntry {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| suction::display(&r.root));
-        let mut what = format!("{} moved", r.moves.len() - r.sorted);
+        let mut what = format!("{} moved", r.pulled());
         if !r.duplicates.is_empty() {
             what += &format!(", {} duplicate(s) removed", r.duplicates.len());
+        }
+        if r.marked > 0 {
+            what += &format!(", {} marked {}", r.marked, suction::DUPLICATE_TAG);
         }
         if r.canceled {
             what += ", canceled";

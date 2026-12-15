@@ -15,7 +15,7 @@ use crate::history::{self, HistoryEntry};
 use crate::logfile::{self, LogFile};
 use crate::settings::Settings;
 use crate::single_instance::{self, Request};
-use crate::suction::{self, Hooks, Kind, Options, Report, Scan, default_categories};
+use crate::suction::{self, Duplicates, Hooks, Kind, Options, Report, Scan, default_categories};
 use crate::update::{self, Outcome, Release};
 use crate::{APP_NAME, StartArgs, WINDOW_ICON_PNG, decode_png};
 
@@ -83,6 +83,8 @@ pub struct App {
     cancel: Arc<AtomicBool>,
     progress: Option<(usize, usize)>,
     confirm: Option<ConfirmRequest>,
+    /// "Clear the undo history?" is showing.
+    confirm_clear: bool,
     history: Vec<HistoryEntry>,
     selected: usize,
     show_settings: bool,
@@ -106,8 +108,9 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, args: StartArgs) -> Self {
         let settings: Settings = cc
             .storage
-            .and_then(|s| eframe::get_value(s, eframe::APP_KEY))
-            .unwrap_or_default();
+            .and_then(|s| eframe::get_value::<Settings>(s, eframe::APP_KEY))
+            .unwrap_or_default()
+            .upgrade();
         let (tx, rx) = channel();
 
         #[cfg(windows)]
@@ -147,6 +150,7 @@ impl App {
             cancel: Arc::new(AtomicBool::new(false)),
             progress: None,
             confirm: None,
+            confirm_clear: false,
             selected: 0,
             show_settings: false,
             show_about: false,
@@ -394,6 +398,56 @@ impl App {
         }
     }
 
+    /// Drops one run from the history; its files stay where they are.
+    fn forget(&mut self, index: usize) {
+        if index < self.history.len() {
+            let entry = self.history.remove(index);
+            self.push(
+                Kind::Info,
+                format!("Removed from the history: {}", entry.label()),
+            );
+            self.history_changed();
+        }
+    }
+
+    /// "Clear the undo history?" with Clear / Cancel.
+    fn clear_history_window(&mut self, ctx: &egui::Context) {
+        if !self.confirm_clear {
+            return;
+        }
+        let mut answer = None;
+        egui::Modal::new(egui::Id::unique("clear-history")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.heading("Clear the history?");
+            ui.add_space(6.0);
+            ui.label(format!(
+                "The {} saved run(s) will be forgotten and can't be undone anymore. Your files are not changed.",
+                self.history.len()
+            ));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("Clear history").strong()).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    answer = Some(false);
+                }
+            });
+        });
+        if let Some(yes) = answer {
+            self.confirm_clear = false;
+            if yes {
+                let n = self.history.len();
+                self.history.clear();
+                self.history_changed();
+                self.push(
+                    Kind::Info,
+                    format!("History cleared ({n} run(s) forgotten)."),
+                );
+            }
+        }
+    }
+
     fn apply_window_level(&self, ctx: &egui::Context) {
         let level = if self.settings.always_on_top {
             egui::WindowLevel::AlwaysOnTop
@@ -436,9 +490,14 @@ impl App {
                 }
                 let s = &mut self.settings;
                 ui.checkbox(&mut s.remove_empty_dirs, "Remove empty folders");
-                ui.checkbox(&mut s.remove_duplicates, "Remove duplicate files").on_hover_text(
-                    "A file with exactly the same content as a file already in the folder is removed instead of being moved.",
-                );
+                ui.label("Duplicate files (same content as a file already there):")
+                    .on_hover_text("Contents are compared byte for byte, whatever the file names.");
+                ui.indent("duplicates", |ui| {
+                    ui.radio_value(&mut s.duplicates, Duplicates::Keep, "Don't check");
+                    ui.radio_value(&mut s.duplicates, Duplicates::Remove, "Remove the extra copies");
+                    ui.radio_value(&mut s.duplicates, Duplicates::Mark, "Keep all, add _DUPLICATE to their names")
+                        .on_hover_text("photo.jpg and its copies become photo_DUPLICATE.jpg, photo_DUPLICATE (1).jpg, …");
+                });
                 ui.checkbox(&mut s.use_recycle_bin, "Delete using the Recycle Bin").on_hover_text(
                     "When off, duplicates and empty folders are deleted for good and Undo can't bring duplicates back.",
                 );
@@ -531,6 +590,7 @@ impl App {
 
             ui.label("History:");
             self.selected = self.selected.min(self.history.len().saturating_sub(1));
+            let mut forget = None;
             let text = self
                 .history
                 .get(self.selected)
@@ -543,10 +603,26 @@ impl App {
                     .selected_text(text)
                     .show_ui(ui, |ui| {
                         for (i, h) in self.history.iter().enumerate().rev() {
-                            ui.selectable_value(&mut self.selected, i, h.label());
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .small_button("✖")
+                                    .on_hover_text("Remove from the history. Files are not changed; this run just can't be undone anymore.")
+                                    .clicked()
+                                {
+                                    forget = Some(i);
+                                }
+                                ui.selectable_value(&mut self.selected, i, h.label());
+                            });
+                        }
+                        ui.separator();
+                        if ui.button("Clear history…").clicked() {
+                            self.confirm_clear = true;
                         }
                     });
             });
+            if let Some(i) = forget {
+                self.forget(i);
+            }
             let older = self.selected + 1 < self.history.len();
             let tip = if older {
                 "Undo this run. Files that later runs moved again may not go back."
@@ -595,8 +671,10 @@ impl App {
     fn active_options_line(&self) -> String {
         let s = &self.settings;
         let mut on = Vec::new();
-        if s.remove_duplicates {
-            on.push("remove duplicates");
+        match s.duplicates {
+            Duplicates::Keep => {}
+            Duplicates::Remove => on.push("remove duplicates"),
+            Duplicates::Mark => on.push("mark duplicates"),
         }
         if s.remove_empty_dirs {
             on.push(if s.use_recycle_bin {
@@ -1210,6 +1288,7 @@ impl eframe::App for App {
             self.about_window(&ctx);
         }
         self.confirm_window(&ctx);
+        self.clear_history_window(&ctx);
         self.update_window(&ctx);
     }
 
