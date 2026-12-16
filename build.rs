@@ -10,8 +10,8 @@ fn main() {
     }
     let mut res = winresource::WindowsResource::new();
     res.set_icon("assets/app.ico")
-        .set("ProductName", "MoBe File Manager")
-        .set("FileDescription", "MoBe File Manager");
+        .set("ProductName", "MoBe Siphon")
+        .set("FileDescription", "MoBe Siphon");
     if let Err(e) = res.compile() {
         println!("cargo:warning=Could not embed the .exe icon ({e}). The app still works.");
     }

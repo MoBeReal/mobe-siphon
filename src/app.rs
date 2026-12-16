@@ -174,6 +174,26 @@ impl App {
             Kind::Info,
             "Ready. Drag & drop a folder, or click \"Select folder\".".into(),
         );
+        for note in args.notes {
+            app.push(Kind::Info, note);
+        }
+        // The Explorer menu from before the rename pointed at the old .exe.
+        #[cfg(windows)]
+        match crate::context_menu::move_from_old_name() {
+            Ok(true) => {
+                app.context_menu = true;
+                app.push(
+                    Kind::Info,
+                    "Explorer right-click menu updated to \"Pull files up with MoBe Siphon\"."
+                        .into(),
+                );
+            }
+            Ok(false) => {}
+            Err(e) => app.push(
+                Kind::Error,
+                format!("ERROR: could not update the Explorer menu: {e}"),
+            ),
+        }
         app.update_tray();
         if !args.folders.is_empty() {
             app.enqueue_folders(&cc.egui_ctx, args.folders);
@@ -558,7 +578,7 @@ impl App {
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("About MoBe File Manager").clicked() {
+                if ui.button("About MoBe Siphon").clicked() {
                     self.show_about = true;
                     ui.close();
                 }

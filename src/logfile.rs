@@ -1,18 +1,26 @@
 //! Writes chosen log lines to a file per day, e.g. `2026-12-14.log`, in
-//! %LOCALAPPDATA%\MoBeFileManager\logs on Windows.
+//! %LOCALAPPDATA%\MoBeSiphon\logs on Windows.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
-/// Where the app keeps its log files.
-pub fn data_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
+fn data_base() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_DATA_HOME"))
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("MoBeFileManager")
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// Where the app keeps its log files and undo history.
+pub fn data_dir() -> PathBuf {
+    data_base().join("MoBeSiphon")
+}
+
+/// The same folder from before the app was renamed (version 0.5 and earlier).
+pub fn old_data_dir() -> PathBuf {
+    data_base().join("MoBeFileManager")
 }
 
 pub fn log_dir() -> PathBuf {

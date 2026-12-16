@@ -1,4 +1,4 @@
-//! Adds "Pull files up with MoBe" to Explorer's right-click menu for folders.
+//! Adds "Pull files up with MoBe Siphon" to Explorer's right-click menu for folders.
 //! Written under HKEY_CURRENT_USER, so no administrator rights are needed.
 //! On Windows 11 it appears under "Show more options".
 
@@ -11,13 +11,13 @@ use winreg::enums::HKEY_CURRENT_USER;
 /// right-click on the empty space inside a folder.
 const ENTRIES: [(&str, &str, &str); 2] = [
     (
-        r"Software\Classes\Directory\shell\MoBeFileManager",
-        "Pull files up with MoBe",
+        r"Software\Classes\Directory\shell\MoBeSiphon",
+        "Pull files up with MoBe Siphon",
         "%1",
     ),
     (
-        r"Software\Classes\Directory\Background\shell\MoBeFileManager",
-        "Pull files up into this folder (MoBe)",
+        r"Software\Classes\Directory\Background\shell\MoBeSiphon",
+        "Pull files up into this folder (MoBe Siphon)",
         "%V",
     ),
 ];
@@ -45,8 +45,32 @@ pub fn register() -> io::Result<()> {
 }
 
 pub fn unregister() -> io::Result<()> {
+    delete_keys(ENTRIES.map(|(path, _, _)| path))
+}
+
+/// The entries from before the app was renamed (version 0.5 and earlier).
+const OLD_KEYS: [&str; 2] = [
+    r"Software\Classes\Directory\shell\MoBeFileManager",
+    r"Software\Classes\Directory\Background\shell\MoBeFileManager",
+];
+
+/// If the menu was added under the old name, replaces it with the new one,
+/// pointing at this .exe. Returns true if it did.
+pub fn move_from_old_name() -> io::Result<bool> {
+    if RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(OLD_KEYS[0])
+        .is_err()
+    {
+        return Ok(false);
+    }
+    delete_keys(OLD_KEYS)?;
+    register()?;
+    Ok(true)
+}
+
+fn delete_keys(paths: [&str; 2]) -> io::Result<()> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    for (path, _, _) in ENTRIES {
+    for path in paths {
         match hkcu.delete_subkey_all(path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}

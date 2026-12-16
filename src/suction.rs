@@ -898,7 +898,7 @@ pub fn undo(report: &Report, log: &mut Log) -> Undone {
             fail(
                 log,
                 format!(
-                    "{} is no longer where MoBe put it (it was moved, renamed or deleted since), \
+                    "{} is no longer where MoBe Siphon put it (it was moved, renamed or deleted since), \
                      so it can't be put back to {}.",
                     display(&m.to),
                     display(&m.from)
@@ -1382,7 +1382,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|l| l.contains("is no longer where MoBe put it")),
+                .any(|l| l.contains("is no longer where MoBe Siphon put it")),
             "{lines:#?}"
         );
         assert!(root.join("sub/a.txt").is_file());

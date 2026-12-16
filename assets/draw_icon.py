@@ -1,4 +1,4 @@
-"""Draws the MoBe File Manager icon. Usage: python draw_icon.py <output folder>"""
+"""Draws the MoBe Siphon icon. Usage: python draw_icon.py <output folder>"""
 import cairocffi as cairo, math, sys
 
 def rrect(c, x, y, w, h, r):

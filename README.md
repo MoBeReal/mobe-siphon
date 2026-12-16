@@ -1,4 +1,4 @@
-# MoBe File Manager
+# MoBe Siphon
 
 A small Windows app, written in Rust, that tidies up folders. Drop a folder on
 the window, or pick one, and every file in its subfolders is moved up into
@@ -6,22 +6,26 @@ that folder.
 Duplicate names get ` (1)`, ` (2)`, … before the extension, and the emptied
 subfolders go to the Recycle Bin.
 
+Up to version 0.5 the app was called **MoBe File Manager**. The first time
+MoBe Siphon starts, it carries over the old version's settings, undo history,
+logs and Explorer menu entry.
+
 ## Build and run (Windows)
 
 ```
 cargo run --release
 ```
 
-The program is written to `target\release\mobe_file_manager.exe`. Release
+The program is written to `target\release\mobe_siphon.exe`. Release
 builds open no console window. The colorful icon is built into the .exe
 (`build.rs`) and is also used for the window and the tray.
 
 * Closing the window hides it in the system tray. To bring it back,
   left-click the tray icon or choose **Launch UI**. The tray menu also has
   **Undo last run**. To quit, choose **Exit** (or **File → Exit**).
-* `mobe_file_manager.exe --tray` starts hidden in the tray. You could put a
+* `mobe_siphon.exe --tray` starts hidden in the tray. You could put a
   shortcut with this flag in `shell:startup`.
-* `mobe_file_manager.exe "C:\Some\Folder"` pulls that folder right away. This
+* `mobe_siphon.exe "C:\Some\Folder"` pulls that folder right away. This
   is what the Explorer right-click menu uses.
 * Only one copy of the app runs at a time. If it's already running (even
   hidden in the tray), a new launch passes its folders to the running copy and
@@ -52,7 +56,7 @@ builds open no console window. The colorful icon is built into the .exe
   `{folder} - ` turns `Vacation\IMG_1.jpg` into `Vacation - IMG_1.jpg`.
 * **Sort by type**: the folder names and file types can be edited.
 * **Log files**: log moved and removed files, and errors, to
-  `%LOCALAPPDATA%\MoBeFileManager\logs\YYYY-MM-DD.log`.
+  `%LOCALAPPDATA%\MoBeSiphon\logs\YYYY-MM-DD.log`.
 
 **Toolbar**
 
@@ -65,7 +69,7 @@ builds open no console window. The colorful icon is built into the .exe
   **Cancel** stops it. A canceled run can be undone like any other.
 
 The last 50 runs are saved in
-`%LOCALAPPDATA%\MoBeFileManager\history.json`, so Undo still works after the
+`%LOCALAPPDATA%\MoBeSiphon\history.json`, so Undo still works after the
 app is closed and opened again.
 
 `Thumbs.db`, `desktop.ini` and `.DS_Store` files are not pulled up. A folder
@@ -89,21 +93,21 @@ on GitHub** opens the repository.
 GitHub builds and tests the app on Windows every time you push (see the
 **Actions** tab). To publish a release that "Check for updates" will find:
 
-1. Change `version` in `Cargo.toml`, for example to `0.5.0`, and run
+1. Change `version` in `Cargo.toml`, for example to `0.7.0`, and run
    `cargo build` so `Cargo.lock` picks up the new version.
 2. Commit and push:
    ```
-   git commit -am "Version 0.5.0"
+   git commit -am "Version 0.7.0"
    git push
    ```
 3. Tag the version and push the tag:
    ```
-   git tag v0.5.0
-   git push origin v0.5.0
+   git tag v0.7.0
+   git push origin v0.7.0
    ```
 
 GitHub then builds the .exe and publishes a release named after the tag, with
-`MoBeFileManager-v0.5.0-windows-x64.exe` attached and notes listing the
+`MoBeSiphon-v0.7.0-windows-x64.exe` attached and notes listing the
 changes. The build stops if the tag doesn't match the version in `Cargo.toml`.
 You can edit the release notes on GitHub afterwards; the app shows them in its
 "Update available" window.

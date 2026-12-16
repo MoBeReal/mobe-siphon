@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-pub const REPO: &str = "MoBeReal/mobe-file-manager";
+pub const REPO: &str = "MoBeReal/mobe-siphon";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone)]
@@ -65,7 +65,7 @@ pub fn check() -> Result<Outcome, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let mut response = agent
         .get(&url)
-        .header("User-Agent", &format!("MoBeFileManager/{CURRENT}"))
+        .header("User-Agent", &format!("MoBeSiphon/{CURRENT}"))
         .header("Accept", "application/vnd.github+json")
         .call()
         .map_err(|e| format!("could not reach GitHub: {e}"))?;
@@ -154,9 +154,9 @@ mod tests {
 
     #[test]
     fn reads_github_answer() {
-        let json = r#"{"tag_name":"v0.5.0","name":"","body":"Fixes","html_url":"https://github.com/MoBeReal/mobe-file-manager/releases/tag/v0.5.0",
+        let json = r#"{"tag_name":"v0.5.0","name":"","body":"Fixes","html_url":"https://github.com/MoBeReal/mobe-siphon/releases/tag/v0.5.0",
             "assets":[{"name":"notes.txt","browser_download_url":"https://github.com/x/notes.txt"},
-                      {"name":"MoBeFileManager-v0.5.0-windows-x64.exe","browser_download_url":"https://github.com/MoBeReal/mobe-file-manager/releases/download/v0.5.0/MoBeFileManager-v0.5.0-windows-x64.exe"}]}"#;
+                      {"name":"MoBeSiphon-v0.5.0-windows-x64.exe","browser_download_url":"https://github.com/MoBeReal/mobe-siphon/releases/download/v0.5.0/MoBeSiphon-v0.5.0-windows-x64.exe"}]}"#;
         match outcome_from_json(json, "0.4.0").unwrap() {
             Outcome::Newer(r) => {
                 assert_eq!(r.version, "0.5.0");

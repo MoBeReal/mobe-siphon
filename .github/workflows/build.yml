@@ -43,18 +43,18 @@ jobs:
         shell: pwsh
         run: |
           $name = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "dev" }
-          Copy-Item target/release/mobe_file_manager.exe "MoBeFileManager-$name-windows-x64.exe"
+          Copy-Item target/release/mobe_siphon.exe "MoBeSiphon-$name-windows-x64.exe"
 
       # Every build's .exe can be downloaded from the run's page for 30 days.
       - uses: actions/upload-artifact@v4
         with:
-          name: MoBeFileManager-windows-x64
-          path: MoBeFileManager-*-windows-x64.exe
+          name: MoBeSiphon-windows-x64
+          path: MoBeSiphon-*-windows-x64.exe
           retention-days: 30
 
       - name: Publish the release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: MoBeFileManager-${{ github.ref_name }}-windows-x64.exe
+          files: MoBeSiphon-${{ github.ref_name }}-windows-x64.exe
           generate_release_notes: true

@@ -1,9 +1,9 @@
 [package]
-name = "mobe_file_manager"
-version = "0.5.1"
+name = "mobe_siphon"
+version = "0.6.0"
 edition = "2024"
-description = "MoBe File Manager - pulls files out of subfolders into the parent folder"
-repository = "https://github.com/MoBeReal/mobe-file-manager"
+description = "MoBe Siphon - pulls files out of subfolders into the parent folder"
+repository = "https://github.com/MoBeReal/mobe-siphon"
 
 [dependencies]
 chrono = "0.4"

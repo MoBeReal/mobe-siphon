@@ -2355,8 +2355,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "mobe_file_manager"
-version = "0.5.1"
+name = "mobe_siphon"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "eframe",

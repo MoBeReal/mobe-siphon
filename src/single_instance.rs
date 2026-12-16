@@ -33,7 +33,7 @@ fn socket_name() -> String {
     let user = std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
         .unwrap_or_default();
-    format!("MoBeFileManager-{user}.sock")
+    format!("MoBeSiphon-{user}.sock")
 }
 
 /// Decides whether this launch is the first copy.

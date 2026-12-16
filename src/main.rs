@@ -1,16 +1,16 @@
 // No console window behind the app in release builds on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! MoBe File Manager (Rust edition).
+//! MoBe Siphon (called MoBe File Manager up to version 0.5).
 //!
 //! Drop a folder on the window (or pick one) and every file in its subfolders
 //! is pulled up into it. Closing the window hides it to the system tray
 //! (Windows); use the tray icon's "Exit" to quit.
 //!
 //! Command line:
-//!   mobe_file_manager.exe                 open the window (with tray icon)
-//!   mobe_file_manager.exe --tray          start hidden in the tray
-//!   mobe_file_manager.exe "C:\Some\Folder" pull that folder up right away
+//!   mobe_siphon.exe                 open the window (with tray icon)
+//!   mobe_siphon.exe --tray          start hidden in the tray
+//!   mobe_siphon.exe "C:\Some\Folder" pull that folder up right away
 //!                                          (used by the Explorer right-click menu)
 //!
 //! Only one copy runs: a second launch hands its folders to the first one.
@@ -18,6 +18,7 @@
 mod app;
 mod history;
 mod logfile;
+mod migrate;
 mod settings;
 mod single_instance;
 mod suction;
@@ -32,7 +33,7 @@ use std::path::PathBuf;
 
 use eframe::egui;
 
-pub const APP_NAME: &str = "MoBe File Manager";
+pub const APP_NAME: &str = "MoBe Siphon";
 pub const WINDOW_ICON_PNG: &[u8] = include_bytes!("../assets/icon_256.png");
 pub const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/icon_32.png");
 
@@ -43,6 +44,8 @@ pub struct StartArgs {
     pub folders: Vec<PathBuf>,
     /// Receives later launches (see `single_instance`).
     pub listener: Option<interprocess::local_socket::Listener>,
+    /// What was carried over from the old name, for the log.
+    pub notes: Vec<String>,
 }
 
 fn main() -> eframe::Result {
@@ -50,6 +53,7 @@ fn main() -> eframe::Result {
         start_hidden: false,
         folders: Vec::new(),
         listener: None,
+        notes: Vec::new(),
     };
     for a in std::env::args_os().skip(1) {
         if a == "--tray" {
@@ -64,6 +68,7 @@ fn main() -> eframe::Result {
         single_instance::Start::Handed => return Ok(()),
         single_instance::Start::First(listener) => args.listener = listener,
     }
+    args.notes = migrate::carry_over_from_old_name();
 
     let (rgba, width, height) = decode_png(WINDOW_ICON_PNG);
     let options = eframe::NativeOptions {
