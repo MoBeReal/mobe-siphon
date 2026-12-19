@@ -129,3 +129,7 @@ repository is **public**.
   menu. Both are Windows only.
 * `assets/` has the icons. `assets/draw_icon.py` regenerates them
   (`pip install cairocffi pillow`, then `python assets/draw_icon.py assets`).
+
+## License
+
+MIT, see [LICENSE](LICENSE).
