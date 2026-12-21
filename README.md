@@ -128,7 +128,7 @@ repository is **public**.
 * `src/tray.rs` is the tray icon and `src/context_menu.rs` is the Explorer
   menu. Both are Windows only.
 * `assets/` has the icons. `assets/draw_icon.py` regenerates them
-  (`pip install cairocffi pillow`, then `python assets/draw_icon.py assets`).
+  (`pip install cairocffi`, then `python assets/draw_icon.py assets`).
 
 ## License
 
