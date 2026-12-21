@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -358,6 +358,7 @@ pub fn run(root: &Path, opts: &Options, remover: &mut dyn Remover, hooks: &mut H
             ..Default::default()
         },
         sizes: HashMap::new(),
+        prints: Fingerprints::default(),
         counter: 0,
     };
     r.go();
@@ -374,6 +375,8 @@ struct Run<'a, 'h> {
     report: Report,
     /// Files in the folder by size, to look for duplicates.
     sizes: HashMap<u64, Vec<PathBuf>>,
+    /// Content fingerprints, so each file is read at most once per run.
+    prints: Fingerprints,
     counter: u32,
 }
 
@@ -617,10 +620,24 @@ impl Run<'_, '_> {
     }
 
     /// A file already in the folder with exactly the same content, if any.
+    ///
+    /// Only files of the same size are compared, by fingerprint (see
+    /// [`Fingerprints`]): a quick one of the start and end of the file first,
+    /// and the full one only when the quick ones match.
     fn find_duplicate(&mut self, source: &Path, size: u64) -> Option<PathBuf> {
         let candidates = self.sizes.get(&size)?.clone();
+        if candidates.is_empty() {
+            return None;
+        }
+        let quick = match self.prints.quick(source, size) {
+            Ok(q) => q,
+            Err(e) => {
+                self.error(format!("could not read {}: {e}", display(source)));
+                return None;
+            }
+        };
         for candidate in candidates {
-            match files_equal(source, &candidate) {
+            match self.prints.same(source, &candidate, size, quick) {
                 Ok(true) => return Some(candidate),
                 Ok(false) => {}
                 Err(e) => self.error(format!(
@@ -670,6 +687,7 @@ impl Run<'_, '_> {
         }
         match fs::rename(source, target) {
             Ok(()) => {
+                self.prints.moved(source, target);
                 (self.hooks.log)(
                     Kind::Moved,
                     format!("{verb}: {}  ->  {}", display(source), display(target)),
@@ -763,7 +781,92 @@ fn sorted_entries(dir: &Path) -> std::io::Result<Vec<Entry>> {
     Ok(out)
 }
 
-/// Compares two files byte for byte.
+/// BLAKE3 fingerprints of file contents, remembered per path so that each
+/// file is read at most once in a run, however often it is compared.
+#[derive(Default)]
+struct Fingerprints {
+    /// Start and end of the file (the whole file when it is small).
+    quick: HashMap<PathBuf, blake3::Hash>,
+    /// The whole file.
+    full: HashMap<PathBuf, blake3::Hash>,
+}
+
+/// How much of the start and of the end goes into the quick fingerprint.
+const SAMPLE: u64 = 64 * 1024;
+
+impl Fingerprints {
+    /// Files up to this size are fingerprinted whole straight away.
+    fn is_small(size: u64) -> bool {
+        size <= 2 * SAMPLE
+    }
+
+    fn quick(&mut self, path: &Path, size: u64) -> std::io::Result<blake3::Hash> {
+        if let Some(h) = self.quick.get(path) {
+            return Ok(*h);
+        }
+        let hash = if Self::is_small(size) {
+            let h = hash_file(path)?;
+            self.full.insert(path.to_path_buf(), h);
+            h
+        } else {
+            let mut file = fs::File::open(path)?;
+            let mut hasher = blake3::Hasher::new();
+            let mut buf = vec![0u8; SAMPLE as usize];
+            file.read_exact(&mut buf)?;
+            hasher.update(&buf);
+            file.seek(SeekFrom::End(-(SAMPLE as i64)))?;
+            file.read_exact(&mut buf)?;
+            hasher.update(&buf);
+            hasher.finalize()
+        };
+        self.quick.insert(path.to_path_buf(), hash);
+        Ok(hash)
+    }
+
+    fn full(&mut self, path: &Path) -> std::io::Result<blake3::Hash> {
+        if let Some(h) = self.full.get(path) {
+            return Ok(*h);
+        }
+        let h = hash_file(path)?;
+        self.full.insert(path.to_path_buf(), h);
+        Ok(h)
+    }
+
+    /// Same content? `a` and `b` have the same size; `quick_a` is `a`'s quick print.
+    fn same(
+        &mut self,
+        a: &Path,
+        b: &Path,
+        size: u64,
+        quick_a: blake3::Hash,
+    ) -> std::io::Result<bool> {
+        if self.quick(b, size)? != quick_a {
+            return Ok(false);
+        }
+        if Self::is_small(size) {
+            return Ok(true); // the quick print already covered the whole file
+        }
+        Ok(self.full(a)? == self.full(b)?)
+    }
+
+    /// Keeps a file's fingerprints when it is moved or renamed.
+    fn moved(&mut self, from: &Path, to: &Path) {
+        for map in [&mut self.quick, &mut self.full] {
+            if let Some(h) = map.remove(from) {
+                map.insert(to.to_path_buf(), h);
+            }
+        }
+    }
+}
+
+fn hash_file(path: &Path) -> std::io::Result<blake3::Hash> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(BufReader::with_capacity(256 * 1024, fs::File::open(path)?))?;
+    Ok(hasher.finalize())
+}
+
+/// Compares two files byte for byte (the tests check the fingerprints agree).
+#[cfg(test)]
 fn files_equal(a: &Path, b: &Path) -> std::io::Result<bool> {
     if fs::metadata(a)?.len() != fs::metadata(b)?.len() {
         return Ok(false);
@@ -785,6 +888,7 @@ fn files_equal(a: &Path, b: &Path) -> std::io::Result<bool> {
     }
 }
 
+#[cfg(test)]
 fn read_full(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut filled = 0;
     while filled < buf.len() {
@@ -1398,6 +1502,47 @@ mod tests {
     }
 
     #[test]
+    fn fingerprints_agree_with_byte_for_byte() {
+        let root = temp_root("prints");
+        let big = |fill: u8| vec![fill; 300 * 1024];
+        let mut cases: Vec<(&str, Vec<u8>, Vec<u8>)> = vec![
+            ("empty", vec![], vec![]),
+            ("small same", b"hello".to_vec(), b"hello".to_vec()),
+            ("small different", b"hello".to_vec(), b"hellO".to_vec()),
+            ("big same", big(7), big(7)),
+        ];
+        // Same size, different only at the start, in the middle, at the end.
+        for (name, pos) in [
+            ("start", 10usize),
+            ("middle", 150 * 1024),
+            ("end", 300 * 1024 - 1),
+        ] {
+            let (a, mut b) = (big(7), big(7));
+            b[pos] = 8;
+            cases.push((name, a, b));
+        }
+        let mut prints = Fingerprints::default();
+        for (name, a, b) in &cases {
+            let (pa, pb) = (
+                root.join(format!("{name}_a")),
+                root.join(format!("{name}_b")),
+            );
+            fs::write(&pa, a).unwrap();
+            fs::write(&pb, b).unwrap();
+            let size = a.len() as u64;
+            let quick = prints.quick(&pa, size).unwrap();
+            let same = prints.same(&pa, &pb, size, quick).unwrap();
+            assert_eq!(same, files_equal(&pa, &pb).unwrap(), "case {name}");
+        }
+        // A moved file keeps its fingerprints (no new read needed).
+        let (from, to) = (root.join("big same_a"), root.join("moved"));
+        fs::rename(&from, &to).unwrap();
+        prints.moved(&from, &to);
+        assert!(prints.quick.contains_key(&to) && prints.full.contains_key(&to));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn duplicate_tag_is_added_once() {
         assert_eq!(with_tag("a.jpg"), "a_DUPLICATE.jpg");
         assert_eq!(with_tag("README"), "README_DUPLICATE");
@@ -1628,5 +1773,71 @@ mod tests {
         assert_eq!(split_name("a.tar.gz"), ("a.tar", ".gz"));
         assert_eq!(split_name(".env"), (".env", ""));
         assert_eq!(clean_name(" a<b>:c? "), "abc");
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use std::time::Instant;
+
+    /// `cargo test --release bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_duplicates() {
+        let root = std::env::temp_dir().join("mobe_bench");
+        let _ = fs::remove_dir_all(&root);
+        // 600 different files of the same size (1 MB) spread over 30 folders,
+        // plus 3 copies each of 5 files of 50 MB.
+        let mut seed = 12345u64;
+        let mut rnd = |buf: &mut [u8]| {
+            for b in buf.iter_mut() {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                *b = seed as u8;
+            }
+        };
+        let mut buf = vec![0u8; 1 << 20];
+        for i in 0..600 {
+            rnd(&mut buf[..4096]); // differ only near the start, same size
+            let p = root.join(format!("f{:02}/file{i}.bin", i % 30));
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, &buf).unwrap();
+        }
+        let mut big = vec![0u8; 50 << 20];
+        for v in 0..5 {
+            rnd(&mut big[..1 << 16]);
+            for c in 0..3 {
+                let p = root.join(format!("v{c}/video{v}.mp4"));
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(&p, &big).unwrap();
+            }
+        }
+        let root = validate(&root).unwrap();
+        let cancel = AtomicBool::new(false);
+        let opts = Options {
+            duplicates: Duplicates::Mark,
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let report = run(
+            &root,
+            &opts,
+            &mut DeletePermanently,
+            &mut Hooks {
+                log: &mut |_, _| {},
+                progress: &mut |_| {},
+                cancel: &cancel,
+            },
+        );
+        println!(
+            "BENCH: {:.2?} for {} files, {} marked, {} errors",
+            start.elapsed(),
+            report.pulled(),
+            report.marked,
+            report.errors
+        );
+        fs::remove_dir_all(&root).unwrap();
     }
 }

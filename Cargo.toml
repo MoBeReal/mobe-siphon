@@ -1,11 +1,12 @@
 [package]
 name = "mobe_siphon"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2024"
 description = "MoBe Siphon - pulls files out of subfolders into the parent folder"
 repository = "https://github.com/MoBeReal/mobe-siphon"
 
 [dependencies]
+blake3 = "1.8.9"
 chrono = "0.4"
 # Drawn with OpenGL ("glow") instead of the default GPU engine (wgpu), which is
 # much larger and not needed for a simple window. "system_fonts" lets symbols
