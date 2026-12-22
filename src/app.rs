@@ -4,10 +4,10 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use eframe::egui::{self, Color32, RichText};
 
@@ -15,7 +15,9 @@ use crate::history::{self, HistoryEntry};
 use crate::logfile::{self, LogFile};
 use crate::settings::Settings;
 use crate::single_instance::{self, Request};
-use crate::suction::{self, Duplicates, Hooks, Kind, Options, Report, Scan, default_categories};
+use crate::suction::{
+    self, Duplicates, Hooks, Kind, Options, Progress, Report, Scan, Stage, default_categories,
+};
 use crate::update::{self, Outcome, Release};
 use crate::{APP_NAME, StartArgs, WINDOW_ICON_PNG, decode_png};
 
@@ -42,10 +44,6 @@ pub enum Msg {
     Finished(Report),
     /// An undo couldn't put everything back; this part goes back in the history.
     UndoLeft(HistoryEntry),
-    Progress {
-        done: usize,
-        total: usize,
-    },
     Confirm(ConfirmRequest),
     JobDone,
     /// A second launch handed over its folders.
@@ -62,6 +60,16 @@ pub enum Msg {
         manual: bool,
         result: Result<Outcome, String>,
     },
+}
+
+/// Where the running job is. The worker thread updates it at every file; the
+/// window reads it a few times a second.
+#[derive(Default, Clone)]
+struct JobStatus {
+    progress: Progress,
+    /// "Folder 2 of 3" when several were dropped together.
+    folder: usize,
+    folders: usize,
 }
 
 enum Job {
@@ -83,7 +91,7 @@ pub struct App {
     busy: bool,
     queue: VecDeque<Job>,
     cancel: Arc<AtomicBool>,
-    progress: Option<(usize, usize)>,
+    status: Arc<Mutex<JobStatus>>,
     confirm: Option<ConfirmRequest>,
     /// "Clear the undo history?" is showing.
     confirm_clear: bool,
@@ -150,7 +158,7 @@ impl App {
             busy: false,
             queue: VecDeque::new(),
             cancel: Arc::new(AtomicBool::new(false)),
-            progress: None,
+            status: Arc::default(),
             confirm: None,
             confirm_clear: false,
             selected: 0,
@@ -275,7 +283,8 @@ impl App {
             return;
         };
         self.busy = true;
-        self.progress = None;
+        let status = Arc::new(Mutex::new(JobStatus::default()));
+        self.status = status.clone();
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();
         let tx = self.tx.clone();
@@ -286,6 +295,11 @@ impl App {
                 ctx.request_repaint();
             };
             let mut log = |kind: Kind, line: String| send(Msg::Log(kind, stamp(&line)));
+            let mut progress = |p: &Progress| {
+                if let Ok(mut s) = status.lock() {
+                    s.progress.clone_from(p);
+                }
+            };
             match job {
                 Job::Suction {
                     folders,
@@ -293,7 +307,11 @@ impl App {
                     recycle,
                     confirm_over,
                 } => {
-                    for folder in folders {
+                    let count = folders.len();
+                    for (i, folder) in folders.into_iter().enumerate() {
+                        if let Ok(mut s) = status.lock() {
+                            (s.folder, s.folders) = (i + 1, count);
+                        }
                         if cancel.load(Ordering::Relaxed) {
                             log(
                                 Kind::Info,
@@ -312,7 +330,19 @@ impl App {
                                 continue;
                             }
                         };
-                        let scan = suction::scan(&root, &options);
+                        let mut hooks = Hooks {
+                            log: &mut log,
+                            progress: &mut progress,
+                            cancel: &cancel,
+                        };
+                        let scan = suction::scan(&root, &options, &mut hooks);
+                        if cancel.load(Ordering::Relaxed) {
+                            log(
+                                Kind::Info,
+                                format!("Canceled, nothing moved: {}", suction::display(&root)),
+                            );
+                            continue;
+                        }
                         if let Some(limit) = confirm_over
                             && scan.files > limit
                         {
@@ -333,26 +363,24 @@ impl App {
                                 continue;
                             }
                         }
-                        let total = scan.files;
-                        send(Msg::Progress { done: 0, total });
-                        let mut last = Instant::now();
-                        let mut progress = |done: usize| {
-                            if done == total || last.elapsed() > Duration::from_millis(50) {
-                                last = Instant::now();
-                                send(Msg::Progress { done, total });
-                            }
-                        };
                         let mut hooks = Hooks {
                             log: &mut log,
                             progress: &mut progress,
                             cancel: &cancel,
                         };
                         let report = if recycle {
-                            suction::run(&root, &options, &mut suction::RecycleBin, &mut hooks)
+                            suction::run(
+                                &root,
+                                &options,
+                                scan.files,
+                                &mut suction::RecycleBin,
+                                &mut hooks,
+                            )
                         } else {
                             suction::run(
                                 &root,
                                 &options,
+                                scan.files,
                                 &mut suction::DeletePermanently,
                                 &mut hooks,
                             )
@@ -361,7 +389,12 @@ impl App {
                     }
                 }
                 Job::Undo(entry) => {
-                    let result = suction::undo(&entry.report, &mut log);
+                    let mut hooks = Hooks {
+                        log: &mut log,
+                        progress: &mut progress,
+                        cancel: &cancel,
+                    };
+                    let result = suction::undo(&entry.report, &mut hooks);
                     if result.left.changed_anything() {
                         send(Msg::UndoLeft(HistoryEntry {
                             when: entry.when,
@@ -395,9 +428,18 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 
+    /// Quits. A running job is stopped first, so that what it did is saved in
+    /// the undo history; choosing Exit again quits without waiting for it.
     fn exit(&mut self, ctx: &egui::Context) {
-        self.quitting = true;
+        let first_time = !std::mem::replace(&mut self.quitting, true);
         self.cancel_all();
+        if self.busy && first_time {
+            self.push(
+                Kind::Info,
+                "Exiting as soon as the current file is finished…".into(),
+            );
+            return;
+        }
         self.log_file.flush();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -665,35 +707,75 @@ impl App {
             {
                 self.undo(&ctx, self.selected);
             }
+        });
+    }
 
-            if self.busy {
-                ui.separator();
+    /// The strip under the toolbar while a job is running: what it is doing, how
+    /// far along it is, and Cancel.
+    fn progress_strip(&mut self, ui: &mut egui::Ui) {
+        let status = self.status.lock().map(|s| s.clone()).unwrap_or_default();
+        let p = &status.progress;
+        let canceling = self.cancel.load(Ordering::Relaxed);
+
+        let mut title = if canceling {
+            "Stopping…".to_string()
+        } else if self.confirm.is_some() {
+            "Waiting for your answer".to_string()
+        } else {
+            stage_title(p.stage).to_string()
+        };
+        if status.folders > 1 {
+            title += &format!("  (folder {} of {})", status.folder, status.folders);
+        }
+        if !self.queue.is_empty() {
+            title += &format!("  +{} queued", self.queue.len());
+        }
+
+        ui.horizontal(|ui| {
+            ui.strong(title);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .button("Cancel")
+                    .add_enabled(!canceling, egui::Button::new("Cancel"))
                     .on_hover_text("Stop now. What was already done can be undone.")
                     .clicked()
                 {
                     self.cancel_all();
                 }
-                match self.progress {
-                    Some((done, total)) if total > 0 => {
-                        let text = format!("{done} / {total} files");
-                        ui.add(
-                            egui::ProgressBar::new(done as f32 / total as f32)
-                                .desired_width(170.0)
-                                .text(text),
-                        );
-                    }
-                    _ => {
-                        ui.spinner();
-                        ui.label("Working…");
-                    }
-                }
-                if !self.queue.is_empty() {
-                    ui.label(format!("+{} queued", self.queue.len()));
-                }
-            }
+                ui.label(count_text(p));
+            });
         });
+        if p.total > 0 {
+            ui.add(egui::ProgressBar::new(fraction(p)).desired_height(14.0));
+        } else {
+            // No total yet: a full, moving bar rather than a stuck empty one.
+            ui.add(
+                egui::ProgressBar::new(1.0)
+                    .desired_height(14.0)
+                    .animate(true),
+            );
+        }
+        match p.read {
+            // A big file gets its own bar: the main one only moves per file.
+            Some((read, size)) if size >= BIG_FILE => {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::ProgressBar::new(read as f32 / size as f32)
+                            .desired_width(200.0)
+                            .desired_height(8.0),
+                    );
+                    let text = format!(
+                        "Reading {} of {}: {}",
+                        size_text(read),
+                        size_text(size),
+                        p.file
+                    );
+                    ui.add(egui::Label::new(RichText::new(text).weak()).truncate());
+                });
+            }
+            _ => {
+                ui.add(egui::Label::new(RichText::new(&p.file).weak()).truncate());
+            }
+        }
     }
 
     fn active_options_line(&self) -> String {
@@ -1190,6 +1272,46 @@ fn rename_example(prefix: &str, suffix: &str) -> String {
     format!("{}IMG_1{}.jpg", fill(prefix), fill(suffix))
 }
 
+/// Files from this size on show how much of them has been read.
+const BIG_FILE: u64 = 20_000_000;
+
+fn stage_title(stage: Stage) -> &'static str {
+    match stage {
+        Stage::Counting => "Counting files",
+        Stage::Checking => "Checking files already in the folder",
+        Stage::Moving => "Moving files up",
+        Stage::Sorting => "Sorting files by type",
+        Stage::PuttingBack => "Undo: putting files back",
+        Stage::Restoring => "Undo: restoring from the Recycle Bin",
+    }
+}
+
+fn count_text(p: &Progress) -> String {
+    if p.total == 0 {
+        return format!("{} found", group_digits(p.done));
+    }
+    format!(
+        "{} of {} files ({}%)",
+        group_digits(p.done),
+        group_digits(p.total),
+        (fraction(p) * 100.0) as u32
+    )
+}
+
+/// 0 to 1. Never past the end, even if files were added after the count.
+fn fraction(p: &Progress) -> f32 {
+    (p.done as f32 / p.total.max(1) as f32).min(1.0)
+}
+
+/// 1_500_000_000 -> "1.5 GB"
+fn size_text(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.1} GB", bytes as f64 / 1e9)
+    } else {
+        format!("{} MB", bytes / 1_000_000)
+    }
+}
+
 /// 1240 -> "1,240"
 fn group_digits(n: usize) -> String {
     let s = n.to_string();
@@ -1221,10 +1343,13 @@ impl eframe::App for App {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Log(kind, line) => self.push_stamped(kind, line),
-                Msg::Progress { done, total } => self.progress = Some((done, total)),
                 Msg::Confirm(req) => {
-                    self.show_window(ctx);
-                    self.confirm = Some(req);
+                    if self.cancel.load(Ordering::Relaxed) {
+                        let _ = req.reply.send(false);
+                    } else {
+                        self.show_window(ctx);
+                        self.confirm = Some(req);
+                    }
                 }
                 Msg::UndoLeft(entry) => {
                     self.history.push(entry);
@@ -1240,10 +1365,9 @@ impl eframe::App for App {
                 }
                 Msg::JobDone => {
                     self.busy = false;
-                    self.progress = None;
                     self.log_file.flush();
                     self.start_next(ctx);
-                    if !self.busy && self.settings.exit_when_finished {
+                    if !self.busy && (self.quitting || self.settings.exit_when_finished) {
                         self.exit(ctx);
                     }
                 }
@@ -1270,10 +1394,21 @@ impl eframe::App for App {
             }
         }
 
-        // Closing the window hides it to the tray instead of quitting.
-        if ctx.input(|i| i.viewport().close_requested()) && self.has_tray() && !self.quitting {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        // Closing the window hides it to the tray instead of quitting. Without a
+        // tray icon it quits, after stopping a running job.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
+            if self.has_tray() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else if self.busy {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.exit(ctx);
+            }
+        }
+
+        // The worker doesn't wake the window at every file; look regularly instead.
+        if self.busy {
+            ctx.request_repaint_after(Duration::from_millis(60));
         }
     }
 
@@ -1308,6 +1443,13 @@ impl eframe::App for App {
             self.toolbar(ui, frame);
             ui.add_space(5.0);
         });
+        if self.busy {
+            egui::Panel::top("progress").show(ui, |ui| {
+                ui.add_space(5.0);
+                self.progress_strip(ui);
+                ui.add_space(5.0);
+            });
+        }
         egui::Panel::bottom("log")
             .resizable(true)
             .default_size(200.0)
@@ -1339,6 +1481,21 @@ mod tests {
             super::plain_notes("## What's new\n- **Faster** check\n"),
             "What's new\n• Faster check"
         );
+    }
+
+    #[test]
+    fn progress_texts() {
+        use super::*;
+        let p = |done, total| Progress {
+            done,
+            total,
+            ..Default::default()
+        };
+        assert_eq!(count_text(&p(1240, 0)), "1,240 found");
+        assert_eq!(count_text(&p(1500, 30_000)), "1,500 of 30,000 files (5%)");
+        assert_eq!(fraction(&p(12, 10)), 1.0);
+        assert_eq!(size_text(1_500_000_000), "1.5 GB");
+        assert_eq!(size_text(25_400_000), "25 MB");
     }
 
     #[test]

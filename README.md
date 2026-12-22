@@ -65,8 +65,12 @@ builds open no console window. The colorful icon is built into the .exe
   Each run in the list has a ✖ button that removes it from the history, and
   **Clear history…** at the bottom forgets them all. Your files are not
   changed; those runs just can't be undone anymore.
-* While a run is working, a progress bar shows the files done so far, and
-  **Cancel** stops it. A canceled run can be undone like any other.
+* While the app is working, a progress strip under the toolbar shows the stage
+  (counting, checking duplicates, moving, sorting or undoing), the files done
+  so far and the current file. Large files being compared get their own bar.
+* **Cancel** stops any of these, even in the middle of reading a large file. A
+  canceled run can be undone like any other, and a canceled undo can be
+  continued from the history.
 
 The last 50 runs are saved in
 `%LOCALAPPDATA%\MoBeSiphon\history.json`, so Undo still works after the

@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -283,11 +283,64 @@ fn is_protected(abs: &Path) -> bool {
         .any(|p| same_path(&simplify(p), abs))
 }
 
-/// What a run reports back while it works, and how it is told to stop.
+/// What a job is doing right now.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// Counting the files in the subfolders (the total isn't known yet).
+    #[default]
+    Counting,
+    /// Looking at the files that are already in the folder, for duplicates.
+    Checking,
+    Moving,
+    Sorting,
+    /// Undo: moving files back.
+    PuttingBack,
+    /// Undo: bringing duplicates back from the Recycle Bin.
+    Restoring,
+}
+
+/// How far along a job is, for the progress bar.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Progress {
+    pub stage: Stage,
+    /// Files handled so far in this stage.
+    pub done: usize,
+    /// Files in this stage; 0 while it isn't known.
+    pub total: usize,
+    /// Name of the file being worked on.
+    pub file: String,
+    /// Bytes read and size, while a file's content is being read.
+    pub read: Option<(u64, u64)>,
+}
+
+impl Progress {
+    fn new(stage: Stage, total: usize) -> Self {
+        Self {
+            stage,
+            total,
+            ..Default::default()
+        }
+    }
+
+    fn start_file(&mut self, path: &Path) {
+        self.file = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.read = None;
+    }
+
+    fn finish_file(&mut self) {
+        self.done += 1;
+        self.read = None;
+    }
+}
+
+/// What a job reports back while it works, and how it is told to stop.
 pub struct Hooks<'a> {
     pub log: &'a mut dyn FnMut(Kind, String),
-    /// Called with the number of files handled so far (see [`Scan::files`]).
-    pub progress: &'a mut dyn FnMut(usize),
+    /// Called often: at every file, and while large files are being read.
+    pub progress: &'a mut dyn FnMut(&Progress),
     pub cancel: &'a AtomicBool,
 }
 
@@ -300,30 +353,40 @@ pub struct Scan {
 }
 
 /// Counts the files and subfolders a run would pull from, using the same rules.
-pub fn scan(root: &Path, opts: &Options) -> Scan {
-    fn walk(dir: &Path, scan: &mut Scan) {
+/// Stops early when canceled, so check `hooks.cancel` before using the result.
+pub fn scan(root: &Path, opts: &Options, hooks: &mut Hooks) -> Scan {
+    fn walk(dir: &Path, scan: &mut Scan, progress: &mut Progress, hooks: &mut Hooks) {
         scan.folders += 1;
+        progress.start_file(dir);
+        (hooks.progress)(progress);
         let Ok(entries) = sorted_entries(dir) else {
             return;
         };
         for e in entries {
+            if hooks.cancel.load(Ordering::Relaxed) {
+                return;
+            }
             if e.is_dir {
-                walk(&e.path, scan);
+                walk(&e.path, scan, progress, hooks);
             } else if !(e.is_link && fs::metadata(&e.path).is_ok_and(|m| m.is_dir()))
                 && !is_junk(&e.path)
             {
                 scan.files += 1;
+                progress.done = scan.files;
             }
         }
+        (hooks.progress)(progress);
     }
     let mut scan = Scan::default();
+    let mut progress = Progress::new(Stage::Counting, 0);
+    (hooks.progress)(&progress);
     let skip = sorting_folder_names(opts);
     if let Ok(entries) = sorted_entries(root) {
         for e in entries
             .iter()
             .filter(|e| e.is_dir && !skip.contains(&lower_name(&e.path)))
         {
-            walk(&e.path, &mut scan);
+            walk(&e.path, &mut scan, &mut progress, hooks);
         }
     }
     scan
@@ -345,14 +408,22 @@ fn lower_name(p: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// Runs suction on `root` (already validated).
-pub fn run(root: &Path, opts: &Options, remover: &mut dyn Remover, hooks: &mut Hooks) -> Report {
+/// Runs suction on `root` (already validated). `files` is the count from
+/// [`scan`], for the progress bar.
+pub fn run(
+    root: &Path,
+    opts: &Options,
+    files: usize,
+    remover: &mut dyn Remover,
+    hooks: &mut Hooks,
+) -> Report {
     let mut r = Run {
         root,
         opts,
         remover,
         hooks,
-        done: 0,
+        files,
+        progress: Progress::default(),
         report: Report {
             root: root.to_path_buf(),
             ..Default::default()
@@ -370,8 +441,9 @@ struct Run<'a, 'h> {
     opts: &'a Options,
     remover: &'a mut dyn Remover,
     hooks: &'a mut Hooks<'h>,
-    /// Files handled so far, for the progress bar.
-    done: usize,
+    /// Files in the subfolders, from the scan.
+    files: usize,
+    progress: Progress,
     report: Report,
     /// Files in the folder by size, to look for duplicates.
     sizes: HashMap<u64, Vec<PathBuf>>,
@@ -387,6 +459,21 @@ impl Run<'_, '_> {
     fn error(&mut self, s: String) {
         self.report.errors += 1;
         (self.hooks.log)(Kind::Error, format!("ERROR: {s}"))
+    }
+
+    fn start_stage(&mut self, stage: Stage, total: usize) {
+        self.progress = Progress::new(stage, total);
+        (self.hooks.progress)(&self.progress);
+    }
+
+    fn start_file(&mut self, path: &Path) {
+        self.progress.start_file(path);
+        (self.hooks.progress)(&self.progress);
+    }
+
+    fn finish_file(&mut self) {
+        self.progress.finish_file();
+        (self.hooks.progress)(&self.progress);
     }
 
     /// True once Cancel was pressed; remembered in the report.
@@ -412,8 +499,15 @@ impl Run<'_, '_> {
         let skip = sorting_folder_names(self.opts);
 
         if self.opts.duplicates != Duplicates::Keep {
-            for e in entries.iter().filter(|e| !e.is_dir && !e.is_link) {
+            let here: Vec<&Entry> = entries.iter().filter(|e| !e.is_dir && !e.is_link).collect();
+            self.start_stage(Stage::Checking, here.len());
+            for e in here {
+                if self.canceled() {
+                    break;
+                }
+                self.start_file(&e.path);
                 let Ok(m) = fs::metadata(&e.path) else {
+                    self.finish_file();
                     continue;
                 };
                 let mut path = e.path.clone();
@@ -426,9 +520,13 @@ impl Run<'_, '_> {
                     path = self.mark_existing(&path, m.len()).unwrap_or(path);
                 }
                 self.sizes.entry(m.len()).or_default().push(path);
+                self.finish_file();
             }
         }
 
+        if !self.canceled() {
+            self.start_stage(Stage::Moving, self.files);
+        }
         for e in &entries {
             if !e.is_dir {
                 continue; // files already in the folder stay where they are
@@ -501,9 +599,12 @@ impl Run<'_, '_> {
             } else if is_junk(&e.path) {
                 // Thumbs.db, desktop.ini...: not worth pulling up.
             } else {
+                self.start_file(&e.path);
                 self.pull_file(&e.path);
-                self.done += 1;
-                (self.hooks.progress)(self.done);
+                if self.canceled() {
+                    return;
+                }
+                self.finish_file();
             }
         }
 
@@ -542,6 +643,11 @@ impl Run<'_, '_> {
             Some(size) if mode != Duplicates::Keep => self.find_duplicate(source, size),
             _ => None,
         };
+        // Canceled while its content was being read: we don't know whether it is
+        // a duplicate, so leave the file where it is.
+        if mode != Duplicates::Keep && self.canceled() {
+            return;
+        }
 
         if let Some(original) = &original
             && mode == Duplicates::Remove
@@ -629,17 +735,24 @@ impl Run<'_, '_> {
         if candidates.is_empty() {
             return None;
         }
-        let quick = match self.prints.quick(source, size) {
+        // Canceled reads end with an error too, but that is not worth reporting.
+        let quick = match self.with_reader(|prints, on_read| prints.quick(source, size, on_read)) {
             Ok(q) => q,
             Err(e) => {
-                self.error(format!("could not read {}: {e}", display(source)));
+                if !self.canceled() {
+                    self.error(format!("could not read {}: {e}", display(source)));
+                }
                 return None;
             }
         };
         for candidate in candidates {
-            match self.prints.same(source, &candidate, size, quick) {
+            let same = self.with_reader(|prints, on_read| {
+                prints.same(source, &candidate, size, quick, on_read)
+            });
+            match same {
                 Ok(true) => return Some(candidate),
                 Ok(false) => {}
+                Err(_) if self.canceled() => return None,
                 Err(e) => self.error(format!(
                     "could not compare {} with {}: {e}",
                     display(source),
@@ -648,6 +761,22 @@ impl Run<'_, '_> {
             }
         }
         None
+    }
+
+    /// Gives the fingerprints a callback that shows how much of a file has been
+    /// read, and stops the reading when Cancel is pressed.
+    fn with_reader<T>(&mut self, f: impl FnOnce(&mut Fingerprints, &mut OnRead) -> T) -> T {
+        let (hooks, progress) = (&mut *self.hooks, &mut self.progress);
+        let name = progress.file.clone();
+        let result = f(&mut self.prints, &mut |path, read, size| {
+            progress.start_file(path);
+            progress.read = Some((read, size));
+            (hooks.progress)(progress);
+            !hooks.cancel.load(Ordering::Relaxed)
+        });
+        self.progress.file = name;
+        self.progress.read = None;
+        result
     }
 
     /// The file's name with the prefix and suffix from the options added.
@@ -712,7 +841,17 @@ impl Run<'_, '_> {
             Ok(e) => e,
             Err(e) => return self.error(format!("cannot read {}: {e}", display(root))),
         };
-        for e in entries.into_iter().filter(|e| !e.is_dir && !e.is_link) {
+        let files: Vec<Entry> = entries
+            .into_iter()
+            .filter(|e| !e.is_dir && !e.is_link)
+            .collect();
+        self.start_stage(Stage::Sorting, files.len());
+        for (i, e) in files.into_iter().enumerate() {
+            if self.canceled() {
+                return;
+            }
+            self.progress.done = i;
+            self.start_file(&e.path);
             let ext = e
                 .path
                 .extension()
@@ -791,6 +930,10 @@ struct Fingerprints {
     full: HashMap<PathBuf, blake3::Hash>,
 }
 
+/// Told before each piece of a file is read: the file, bytes read so far and
+/// its size. Returning false stops the reading with an error.
+type OnRead<'a> = dyn FnMut(&Path, u64, u64) -> bool + 'a;
+
 /// How much of the start and of the end goes into the quick fingerprint.
 const SAMPLE: u64 = 64 * 1024;
 
@@ -800,12 +943,17 @@ impl Fingerprints {
         size <= 2 * SAMPLE
     }
 
-    fn quick(&mut self, path: &Path, size: u64) -> std::io::Result<blake3::Hash> {
+    fn quick(
+        &mut self,
+        path: &Path,
+        size: u64,
+        on_read: &mut OnRead,
+    ) -> std::io::Result<blake3::Hash> {
         if let Some(h) = self.quick.get(path) {
             return Ok(*h);
         }
         let hash = if Self::is_small(size) {
-            let h = hash_file(path)?;
+            let h = hash_file(path, on_read)?;
             self.full.insert(path.to_path_buf(), h);
             h
         } else {
@@ -823,11 +971,11 @@ impl Fingerprints {
         Ok(hash)
     }
 
-    fn full(&mut self, path: &Path) -> std::io::Result<blake3::Hash> {
+    fn full(&mut self, path: &Path, on_read: &mut OnRead) -> std::io::Result<blake3::Hash> {
         if let Some(h) = self.full.get(path) {
             return Ok(*h);
         }
-        let h = hash_file(path)?;
+        let h = hash_file(path, on_read)?;
         self.full.insert(path.to_path_buf(), h);
         Ok(h)
     }
@@ -839,14 +987,15 @@ impl Fingerprints {
         b: &Path,
         size: u64,
         quick_a: blake3::Hash,
+        on_read: &mut OnRead,
     ) -> std::io::Result<bool> {
-        if self.quick(b, size)? != quick_a {
+        if self.quick(b, size, on_read)? != quick_a {
             return Ok(false);
         }
         if Self::is_small(size) {
             return Ok(true); // the quick print already covered the whole file
         }
-        Ok(self.full(a)? == self.full(b)?)
+        Ok(self.full(a, on_read)? == self.full(b, on_read)?)
     }
 
     /// Keeps a file's fingerprints when it is moved or renamed.
@@ -859,10 +1008,27 @@ impl Fingerprints {
     }
 }
 
-fn hash_file(path: &Path) -> std::io::Result<blake3::Hash> {
+fn hash_file(path: &Path, on_read: &mut OnRead) -> std::io::Result<blake3::Hash> {
+    const PIECE: u64 = 1024 * 1024;
+    let mut file = fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    let mut buf = vec![0u8; size.clamp(4096, PIECE) as usize];
     let mut hasher = blake3::Hasher::new();
-    hasher.update_reader(BufReader::with_capacity(256 * 1024, fs::File::open(path)?))?;
-    Ok(hasher.finalize())
+    let mut read = 0u64;
+    loop {
+        if !on_read(path, read, size) {
+            return Err(std::io::Error::other("canceled"));
+        }
+        match file.read(&mut buf) {
+            Ok(0) => return Ok(hasher.finalize()),
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                read += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Compares two files byte for byte (the tests check the fingerprints agree).
@@ -872,8 +1038,8 @@ fn files_equal(a: &Path, b: &Path) -> std::io::Result<bool> {
         return Ok(false);
     }
     let (mut ra, mut rb) = (
-        BufReader::new(fs::File::open(a)?),
-        BufReader::new(fs::File::open(b)?),
+        std::io::BufReader::new(fs::File::open(a)?),
+        std::io::BufReader::new(fs::File::open(b)?),
     );
     let (mut ba, mut bb) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
     loop {
@@ -971,8 +1137,13 @@ pub struct Undone {
 }
 
 /// Puts everything back: files moved, sorted or removed as duplicates, and
-/// removed folders.
-pub fn undo(report: &Report, log: &mut Log) -> Undone {
+/// removed folders. When canceled, what wasn't reached yet is in `left`.
+pub fn undo(report: &Report, hooks: &mut Hooks) -> Undone {
+    let log: &mut Log = &mut *hooks.log;
+    let show = &mut *hooks.progress;
+    let canceled = || hooks.cancel.load(Ordering::Relaxed);
+    let mut progress = Progress::new(Stage::PuttingBack, report.moves.len());
+    show(&progress);
     log(Kind::Info, format!("Undo: {}", display(&report.root)));
     let mut errors = 0;
     let mut fail = |log: &mut Log, s: String| {
@@ -997,7 +1168,15 @@ pub fn undo(report: &Report, log: &mut Log) -> Undone {
     }
 
     let (mut undone, mut restored) = (0, 0);
-    for m in report.moves.iter().rev() {
+    // `left.moves` is filled newest first here and turned around afterwards.
+    for (i, m) in report.moves.iter().rev().enumerate() {
+        if canceled() {
+            left.moves.push(m.clone());
+            continue;
+        }
+        progress.done = i;
+        progress.start_file(&m.from);
+        show(&progress);
         if m.to.symlink_metadata().is_err() {
             fail(
                 log,
@@ -1008,7 +1187,7 @@ pub fn undo(report: &Report, log: &mut Log) -> Undone {
                     display(&m.from)
                 ),
             );
-            left.moves.insert(0, m.clone());
+            left.moves.push(m.clone());
             continue;
         }
         if m.from.symlink_metadata().is_ok() {
@@ -1020,7 +1199,7 @@ pub fn undo(report: &Report, log: &mut Log) -> Undone {
                     display(&m.to)
                 ),
             );
-            left.moves.insert(0, m.clone());
+            left.moves.push(m.clone());
             continue;
         }
         if let Some(parent) = m.from.parent() {
@@ -1036,14 +1215,20 @@ pub fn undo(report: &Report, log: &mut Log) -> Undone {
             }
             Err(e) => {
                 fail(log, format!("could not put {} back: {e}", display(&m.to)));
-                left.moves.insert(0, m.clone());
+                left.moves.push(m.clone());
             }
         }
     }
 
+    left.moves.reverse();
+
     let mut to_restore = Vec::new();
     for d in &report.duplicates {
-        if !d.recycled {
+        if canceled() {
+            if d.recycled {
+                left.duplicates.push(d.clone());
+            }
+        } else if !d.recycled {
             // Nothing can ever bring it back, so it is not kept for later.
             fail(
                 log,
@@ -1066,7 +1251,22 @@ pub fn undo(report: &Report, log: &mut Log) -> Undone {
         }
     }
     if !to_restore.is_empty() {
-        for (path, result) in restore_from_recycle_bin(&to_restore) {
+        progress = Progress::new(Stage::Restoring, to_restore.len());
+        show(&progress);
+        let results = restore_from_recycle_bin(&to_restore, &mut |done| {
+            progress.done = done;
+            show(&progress);
+            !canceled()
+        });
+        // Not reached before Cancel: still in the Recycle Bin.
+        let reached: HashSet<&PathBuf> = results.iter().map(|(p, _)| p).collect();
+        for path in to_restore.iter().filter(|p| !reached.contains(p)) {
+            left.duplicates.push(Duplicate {
+                path: path.clone(),
+                recycled: true,
+            });
+        }
+        for (path, result) in results {
             match result {
                 Ok(()) => {
                     restored += 1;
@@ -1100,12 +1300,18 @@ pub fn undo(report: &Report, log: &mut Log) -> Undone {
         left.created_dirs = report.created_dirs.clone();
     }
 
-    let mut summary = format!("Undo done: {undone} move(s) undone");
+    let word = if canceled() { "canceled" } else { "done" };
+    let mut summary = format!("Undo {word}: {undone} move(s) undone");
     if !report.duplicates.is_empty() {
         summary += &format!(", {restored} duplicate(s) restored");
     }
     log(Kind::Info, format!("{summary}, {errors} error(s)."));
-    if left.changed_anything() {
+    if left.changed_anything() && canceled() {
+        log(
+            Kind::Info,
+            "The rest stays in the history: undo it again to continue.".into(),
+        );
+    } else if left.changed_anything() {
         log(
             Kind::Info,
             "What couldn't be put back stays in the history: fix the cause (for example, \
@@ -1118,8 +1324,14 @@ pub fn undo(report: &Report, log: &mut Log) -> Undone {
 
 /// Restores files from the Recycle Bin. The bin is read only once, however
 /// many files there are (reading it is the slow part).
+///
+/// `on_step` gets the number of files handled so far; when it returns false the
+/// rest is skipped and left out of the results.
 #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
-fn restore_from_recycle_bin(paths: &[PathBuf]) -> Vec<(PathBuf, Result<(), String>)> {
+fn restore_from_recycle_bin(
+    paths: &[PathBuf],
+    on_step: &mut dyn FnMut(usize) -> bool,
+) -> Vec<(PathBuf, Result<(), String>)> {
     let mut items = match trash::os_limited::list() {
         Ok(items) => items,
         Err(e) => {
@@ -1145,29 +1357,34 @@ fn restore_from_recycle_bin(paths: &[PathBuf]) -> Vec<(PathBuf, Result<(), Strin
             )),
         }
     }
-    // One operation for all of them; if that fails, try them one by one.
-    let batch: Vec<_> = found.iter().map(|(_, item)| item.clone()).collect();
-    if trash::os_limited::restore_all(batch).is_ok() {
-        results.extend(found.into_iter().map(|(p, _)| (p, Ok(()))));
-    } else {
-        for (path, item) in found {
-            let ok = path.symlink_metadata().is_ok() // restored by the batch before it failed
-                || trash::os_limited::restore_all([item]).is_ok();
-            results.push((
-                path,
-                if ok {
-                    Ok(())
-                } else {
-                    Err("restore failed".to_string())
-                },
-            ));
+    // A few at a time, so there is progress to show and Cancel works; if a
+    // group fails, its files are tried one by one.
+    for group in found.chunks(16) {
+        if !on_step(results.len()) {
+            break;
+        }
+        let batch: Vec<_> = group.iter().map(|(_, item)| item.clone()).collect();
+        let all_ok = trash::os_limited::restore_all(batch).is_ok();
+        for (path, item) in group {
+            let ok = all_ok
+                || path.symlink_metadata().is_ok() // restored before the group failed
+                || trash::os_limited::restore_all([item.clone()]).is_ok();
+            let result = if ok {
+                Ok(())
+            } else {
+                Err("restore failed".to_string())
+            };
+            results.push((path.clone(), result));
         }
     }
     results
 }
 
 #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
-fn restore_from_recycle_bin(paths: &[PathBuf]) -> Vec<(PathBuf, Result<(), String>)> {
+fn restore_from_recycle_bin(
+    paths: &[PathBuf],
+    _on_step: &mut dyn FnMut(usize) -> bool,
+) -> Vec<(PathBuf, Result<(), String>)> {
     paths
         .iter()
         .map(|p| {
@@ -1252,6 +1469,32 @@ mod tests {
         |_, _| {}
     }
 
+    /// Undo and scan without progress or Cancel.
+    fn undo(report: &Report, log: &mut Log) -> Undone {
+        let cancel = AtomicBool::new(false);
+        super::undo(
+            report,
+            &mut Hooks {
+                log: &mut |k, l| log(k, l),
+                progress: &mut |_| {},
+                cancel: &cancel,
+            },
+        )
+    }
+
+    fn scan(root: &Path, opts: &Options) -> Scan {
+        let cancel = AtomicBool::new(false);
+        super::scan(
+            root,
+            opts,
+            &mut Hooks {
+                log: &mut |_, _| {},
+                progress: &mut |_| {},
+                cancel: &cancel,
+            },
+        )
+    }
+
     fn run_with(root: &Path, opts: &Options) -> Report {
         let root = validate(root).unwrap();
         let mut lines = Vec::new();
@@ -1259,6 +1502,7 @@ mod tests {
         let rep = run(
             &root,
             opts,
+            0,
             &mut TestRemover,
             &mut Hooks {
                 log: &mut |_, l| lines.push(l),
@@ -1530,8 +1774,10 @@ mod tests {
             fs::write(&pa, a).unwrap();
             fs::write(&pb, b).unwrap();
             let size = a.len() as u64;
-            let quick = prints.quick(&pa, size).unwrap();
-            let same = prints.same(&pa, &pb, size, quick).unwrap();
+            let quick = prints.quick(&pa, size, &mut |_, _, _| true).unwrap();
+            let same = prints
+                .same(&pa, &pb, size, quick, &mut |_, _, _| true)
+                .unwrap();
             assert_eq!(same, files_equal(&pa, &pb).unwrap(), "case {name}");
         }
         // A moved file keeps its fingerprints (no new read needed).
@@ -1634,7 +1880,7 @@ mod tests {
             progress: &mut |_| {},
             cancel: &cancel,
         };
-        let report = run(&root, &opts, &mut RecycleBin, &mut hooks);
+        let report = run(&root, &opts, 3, &mut RecycleBin, &mut hooks);
         assert_eq!((report.errors, report.duplicates.len()), (0, 2));
         assert!(!root.join("sub").exists());
         assert_eq!(undo(&report, &mut quiet()).errors, 0);
@@ -1731,9 +1977,12 @@ mod tests {
         let root = validate(&root).unwrap();
         let cancel = AtomicBool::new(false);
         let mut progress = Vec::new();
-        let mut on_progress = |n: usize| {
-            progress.push(n);
-            if n == 3 {
+        let mut on_progress = |p: &Progress| {
+            if progress.last() != Some(&p.done) {
+                progress.push(p.done);
+            }
+            assert_eq!((p.stage, p.total), (Stage::Moving, 10));
+            if p.done == 3 {
                 cancel.store(true, Ordering::Relaxed);
             }
         };
@@ -1743,13 +1992,129 @@ mod tests {
                 progress: &mut on_progress,
                 cancel: &cancel,
             };
-            run(&root, &Options::default(), &mut TestRemover, &mut hooks)
+            run(&root, &Options::default(), 10, &mut TestRemover, &mut hooks)
         };
         assert!(report.canceled);
         assert_eq!(report.moves.len(), 3);
-        assert_eq!(progress, vec![1, 2, 3]);
+        assert_eq!(progress, vec![0, 1, 2, 3]);
         assert!(root.join("sub").is_dir()); // not removed: it still has files
         assert_eq!(undo(&report, &mut quiet()).errors, 0);
+        assert_eq!(names(&root.join("sub")).len(), 10);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn every_stage_reports_progress() {
+        let root = temp_root("stages");
+        touch(&root.join("a.jpg"), "same");
+        touch(&root.join("b.txt"), "b");
+        touch(&root.join("sub/c.jpg"), "same");
+        touch(&root.join("sub/d.mp3"), "d");
+        let root = validate(&root).unwrap();
+        let opts = Options {
+            duplicates: Duplicates::Mark,
+            sort: Some(default_categories()),
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let mut seen: Vec<Progress> = Vec::new();
+        let mut on_progress = |p: &Progress| {
+            assert!(p.stage == Stage::Counting || p.done <= p.total, "{p:?}");
+            seen.push(p.clone());
+        };
+        let mut hooks = Hooks {
+            log: &mut |_, _| {},
+            progress: &mut on_progress,
+            cancel: &cancel,
+        };
+        let found = super::scan(&root, &opts, &mut hooks);
+        let report = run(&root, &opts, found.files, &mut TestRemover, &mut hooks);
+        assert_eq!(super::undo(&report, &mut hooks).errors, 0);
+
+        let mut stages: Vec<Stage> = seen.iter().map(|p| p.stage).collect();
+        stages.dedup();
+        use Stage::*;
+        assert_eq!(
+            stages,
+            vec![Counting, Checking, Moving, Sorting, PuttingBack]
+        );
+        for (stage, total) in [(Checking, 2), (Moving, 2), (Sorting, 4)] {
+            assert!(
+                seen.iter()
+                    .filter(|p| p.stage == stage)
+                    .all(|p| p.total == total)
+            );
+        }
+        assert!(seen.iter().any(|p| p.read.is_some()));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Canceling in the middle of reading a large file must not move that file.
+    #[test]
+    fn cancel_works_while_a_large_file_is_read() {
+        let root = temp_root("cancel_read");
+        let big = "x".repeat(5 << 20);
+        touch(&root.join("a.bin"), &big);
+        touch(&root.join("sub/b.bin"), &big);
+        let root = validate(&root).unwrap();
+        for mode in [Duplicates::Mark, Duplicates::Remove] {
+            let cancel = AtomicBool::new(false);
+            let mut last_read = 0;
+            let mut on_progress = |p: &Progress| {
+                if let Some((read, size)) = p.read {
+                    assert_eq!(size, 5 << 20);
+                    last_read = read;
+                    if read >= 2 << 20 {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+            };
+            let opts = Options {
+                duplicates: mode,
+                ..Default::default()
+            };
+            let mut hooks = Hooks {
+                log: &mut |_, _| {},
+                progress: &mut on_progress,
+                cancel: &cancel,
+            };
+            let report = run(&root, &opts, 1, &mut TestRemover, &mut hooks);
+            assert!(report.canceled && !report.changed_anything());
+            assert_eq!(report.errors, 0);
+            assert_eq!(last_read, 2 << 20); // stopped there, not at the end
+            assert!(root.join("sub/b.bin").is_file());
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_canceled_undo_can_be_continued() {
+        let root = temp_root("cancel_undo");
+        for i in 0..10 {
+            touch(&root.join(format!("sub/f{i}.txt")), "x");
+        }
+        let report = run_with(&root, &Options::default());
+        let cancel = AtomicBool::new(false);
+        let mut on_progress = |p: &Progress| {
+            if p.done == 4 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        };
+        let first = super::undo(
+            &report,
+            &mut Hooks {
+                log: &mut |_, _| {},
+                progress: &mut on_progress,
+                cancel: &cancel,
+            },
+        );
+        assert_eq!((first.errors, first.left.moves.len()), (0, 5));
+        assert_eq!(names(&root.join("sub")).len(), 5);
+        // Same order as before, so continuing works like the original undo.
+        assert_eq!(first.left.moves[0].from, report.moves[0].from);
+        let second = undo(&first.left, &mut quiet());
+        assert_eq!((second.errors, second.left.changed_anything()), (0, false));
+        assert_eq!(names(&root), vec!["sub"]);
         assert_eq!(names(&root.join("sub")).len(), 10);
         fs::remove_dir_all(&root).unwrap();
     }
@@ -1824,6 +2189,7 @@ mod bench {
         let report = run(
             &root,
             &opts,
+            615,
             &mut DeletePermanently,
             &mut Hooks {
                 log: &mut |_, _| {},
