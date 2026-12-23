@@ -13,10 +13,12 @@ use eframe::egui::{self, Color32, RichText};
 
 use crate::history::{self, HistoryEntry};
 use crate::logfile::{self, LogFile};
+use crate::preview::{Preview, PreviewRequest};
 use crate::settings::{Settings, Theme};
 use crate::single_instance::{self, Request};
 use crate::suction::{
-    self, Duplicates, Hooks, Kind, Options, Progress, Report, Scan, Stage, default_categories,
+    self, Duplicates, Hooks, Kind, Options, Progress, Report, Scan, Stage, TypeFilter,
+    default_categories,
 };
 use crate::update::{self, Outcome, Release};
 use crate::{APP_NAME, StartArgs, WINDOW_ICON_PNG, decode_png};
@@ -45,6 +47,8 @@ pub enum Msg {
     /// An undo couldn't put everything back; this part goes back in the history.
     UndoLeft(HistoryEntry),
     Confirm(ConfirmRequest),
+    /// What a run would do, for the user to approve.
+    Preview(PreviewRequest),
     JobDone,
     /// A second launch handed over its folders.
     Remote(Request),
@@ -70,6 +74,8 @@ struct JobStatus {
     /// "Folder 2 of 3" when several were dropped together.
     folder: usize,
     folders: usize,
+    /// Working out a preview: nothing is moved yet.
+    preview: bool,
 }
 
 enum Job {
@@ -78,6 +84,7 @@ enum Job {
         options: Options,
         recycle: bool,
         confirm_over: Option<usize>,
+        preview: bool,
     },
     Undo(HistoryEntry),
 }
@@ -93,6 +100,10 @@ pub struct App {
     cancel: Arc<AtomicBool>,
     status: Arc<Mutex<JobStatus>>,
     confirm: Option<ConfirmRequest>,
+    /// Shown instead of the drop area until it is answered.
+    preview: Option<Preview>,
+    /// Name being typed in "Save as profile", while that is showing.
+    new_profile: Option<String>,
     /// "Clear the undo history?" is showing.
     confirm_clear: bool,
     history: Vec<HistoryEntry>,
@@ -162,6 +173,8 @@ impl App {
             cancel: Arc::new(AtomicBool::new(false)),
             status: Arc::default(),
             confirm: None,
+            preview: None,
+            new_profile: None,
             confirm_clear: false,
             selected: 0,
             show_settings: false,
@@ -271,6 +284,7 @@ impl App {
             options: s.options(),
             recycle: s.use_recycle_bin,
             confirm_over: s.confirm_large.then_some(s.confirm_over),
+            preview: s.preview,
         };
         self.queue.push_back(job);
         self.start_next(ctx);
@@ -308,11 +322,12 @@ impl App {
                     options,
                     recycle,
                     confirm_over,
+                    preview,
                 } => {
                     let count = folders.len();
                     for (i, folder) in folders.into_iter().enumerate() {
                         if let Ok(mut s) = status.lock() {
-                            (s.folder, s.folders) = (i + 1, count);
+                            (s.folder, s.folders, s.preview) = (i + 1, count, preview);
                         }
                         if cancel.load(Ordering::Relaxed) {
                             log(
@@ -338,6 +353,7 @@ impl App {
                             cancel: &cancel,
                         };
                         let scan = suction::scan(&root, &options, &mut hooks);
+                        let mut files = scan.files;
                         if cancel.load(Ordering::Relaxed) {
                             log(
                                 Kind::Info,
@@ -345,7 +361,57 @@ impl App {
                             );
                             continue;
                         }
-                        if let Some(limit) = confirm_over
+                        let mut options = options.clone();
+                        let mut prints = Default::default();
+                        if preview {
+                            let plan = suction::plan(
+                                &root,
+                                &options,
+                                scan.files,
+                                &mut Hooks {
+                                    log: &mut log,
+                                    progress: &mut progress,
+                                    cancel: &cancel,
+                                },
+                            );
+                            let mut answer = None;
+                            if plan.items.is_empty() && !cancel.load(Ordering::Relaxed) {
+                                let left = plan.filtered;
+                                log(
+                                    Kind::Info,
+                                    format!(
+                                        "Preview: nothing to do in {} ({left} file(s) left out by the filters).",
+                                        suction::display(&root)
+                                    ),
+                                );
+                                continue;
+                            } else if !cancel.load(Ordering::Relaxed) {
+                                let (reply, wait) = channel();
+                                send(Msg::Preview(PreviewRequest {
+                                    root: root.clone(),
+                                    items: plan.items,
+                                    filtered: plan.filtered,
+                                    reply,
+                                }));
+                                answer = wait.recv().unwrap_or(None);
+                            }
+                            let Some(approved) = answer else {
+                                log(
+                                    Kind::Info,
+                                    format!(
+                                        "Preview canceled, nothing moved: {}",
+                                        suction::display(&root)
+                                    ),
+                                );
+                                continue;
+                            };
+                            files = approved.paths.iter().filter(|p| !p.is_dir()).count();
+                            options.approved = Some(approved);
+                            prints = plan.prints;
+                            if let Ok(mut s) = status.lock() {
+                                s.preview = false;
+                            }
+                        } else if let Some(limit) = confirm_over
                             && scan.files > limit
                         {
                             let (reply, answer) = channel();
@@ -371,18 +437,20 @@ impl App {
                             cancel: &cancel,
                         };
                         let report = if recycle {
-                            suction::run(
+                            suction::run_with(
                                 &root,
                                 &options,
-                                scan.files,
+                                files,
+                                prints,
                                 &mut suction::RecycleBin,
                                 &mut hooks,
                             )
                         } else {
-                            suction::run(
+                            suction::run_with(
                                 &root,
                                 &options,
-                                scan.files,
+                                files,
+                                prints,
                                 &mut suction::DeletePermanently,
                                 &mut hooks,
                             )
@@ -421,6 +489,9 @@ impl App {
         }
         if let Some(c) = self.confirm.take() {
             let _ = c.reply.send(false);
+        }
+        if let Some(p) = self.preview.take() {
+            p.cancel();
         }
     }
 
@@ -586,8 +657,10 @@ impl App {
                     "When off, duplicates and empty folders are deleted for good and Undo can't bring duplicates back.",
                 );
                 ui.checkbox(&mut s.sort_enabled, "Sort files into folders by type");
+                ui.checkbox(&mut s.preview, "Preview before moving")
+                    .on_hover_text("Shows everything a run would do, so you can untick what you don't want.");
                 ui.checkbox(&mut s.confirm_large, format!("Ask before moving more than {} files", s.confirm_over))
-                    .on_hover_text("Change the number in \"Rename, sorting and log settings…\".");
+                    .on_hover_text("Change the number in \"More settings…\". Not asked when there is a preview.");
                 ui.separator();
                 if ui.checkbox(&mut s.enable_undo, "Enable Undo").changed() && !s.enable_undo {
                     self.history.clear();
@@ -617,7 +690,7 @@ impl App {
                     }
                 }
                 ui.separator();
-                if ui.button("Rename, sorting and log settings…").clicked() {
+                if ui.button("More settings…").on_hover_text("Renaming, sorting, safety and log files").clicked() {
                     self.show_settings = true;
                     ui.close();
                 }
@@ -644,10 +717,11 @@ impl App {
 
     fn toolbar(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         let ctx = ui.ctx().clone();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Select folder…").clicked() {
                 self.pick_folder(&ctx, frame);
             }
+            self.profile_box(ui);
             ui.separator();
 
             let can_undo = self.can_undo();
@@ -682,7 +756,7 @@ impl App {
                 .unwrap_or_else(|| "(empty)".into());
             ui.add_enabled_ui(!self.history.is_empty(), |ui| {
                 egui::ComboBox::from_id_salt("history")
-                    .width(330.0)
+                    .width(280.0)
                     .truncate()
                     .selected_text(text)
                     .show_ui(ui, |ui| {
@@ -736,7 +810,8 @@ impl App {
         } else if self.confirm.is_some() {
             "Waiting for your answer".to_string()
         } else {
-            stage_title(p.stage).to_string()
+            let prefix = if status.preview { "Preview: " } else { "" };
+            format!("{prefix}{}", stage_title(p.stage))
         };
         if status.folders > 1 {
             title += &format!("  (folder {} of {})", status.folder, status.folders);
@@ -792,6 +867,129 @@ impl App {
         }
     }
 
+    /// The list of profiles: pick, save, remove.
+    fn profile_box(&mut self, ui: &mut egui::Ui) {
+        let current = self
+            .settings
+            .current_profile()
+            .map(|(n, changed)| (n.to_string(), changed));
+        let text = match &current {
+            Some((name, false)) => name.clone(),
+            Some((name, true)) => format!("{name} (changed)"),
+            None => "(none)".into(),
+        };
+        let (mut pick, mut remove, mut update) = (None, None, false);
+        ui.label("Profile:").on_hover_text(
+            "A saved set of options: duplicates, filters, renaming, sorting and so on.",
+        );
+        egui::ComboBox::from_id_salt("profile")
+            .width(130.0)
+            .truncate()
+            .selected_text(text)
+            .show_ui(ui, |ui| {
+                for (i, p) in self.settings.profiles.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .small_button("✖")
+                            .on_hover_text(
+                                "Remove this profile. The current options stay as they are.",
+                            )
+                            .clicked()
+                        {
+                            remove = Some(i);
+                        }
+                        let on = current.as_ref().is_some_and(|(n, _)| *n == p.name);
+                        if ui.selectable_label(on, &p.name).clicked() {
+                            pick = Some(p.name.clone());
+                        }
+                    });
+                }
+                if !self.settings.profiles.is_empty() {
+                    ui.separator();
+                }
+                if let Some((name, true)) = &current
+                    && ui.button(format!("Save changes to \"{name}\"")).clicked()
+                {
+                    update = true;
+                }
+                if ui.button("Save current options as…").clicked() {
+                    self.new_profile = Some(String::new());
+                }
+            });
+        if let Some(name) = pick {
+            self.settings.use_profile(&name);
+            self.push(Kind::Info, format!("Profile: {name}"));
+        }
+        if let Some(i) = remove {
+            let p = self.settings.profiles.remove(i);
+            self.push(Kind::Info, format!("Profile removed: {}", p.name));
+        }
+        if update && let Some((name, _)) = current {
+            self.settings.save_profile(&name);
+            self.push(Kind::Info, format!("Profile saved: {name}"));
+        }
+    }
+
+    /// Asks for the name of a new profile.
+    fn new_profile_window(&mut self, ctx: &egui::Context) {
+        let Some(name) = &mut self.new_profile else {
+            return;
+        };
+        let mut answer = None;
+        egui::Modal::new(egui::Id::unique("new-profile")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.heading("Save the current options as a profile");
+            ui.add_space(6.0);
+            let edit = egui::TextEdit::singleline(name).hint_text("Name, e.g. Photos").desired_width(f32::INFINITY);
+            let response = ui.add(edit);
+            if !response.has_focus() && !response.lost_focus() {
+                response.request_focus();
+            }
+            let exists = self.settings.find_profile(name).is_some();
+            ui.label(
+                RichText::new(if exists {
+                    "A profile with this name exists and will be replaced."
+                } else {
+                    "Includes duplicates, empty folders, filters, renaming, sorting and the preview."
+                })
+                .weak(),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let ok = !name.trim().is_empty();
+                let label = if exists { "Replace" } else { "Save" };
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.add_enabled(ok, egui::Button::new(RichText::new(label).strong())).clicked() || (ok && enter) {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    answer = Some(false);
+                }
+            });
+        });
+        if let Some(save) = answer {
+            let name = self.new_profile.take().unwrap_or_default();
+            if save {
+                self.settings.save_profile(&name);
+                self.push(Kind::Info, format!("Profile saved: {}", name.trim()));
+            }
+        }
+    }
+
+    /// The windows that can be open on top of the main one.
+    fn windows(&mut self, ctx: &egui::Context) {
+        if self.show_settings {
+            self.settings_window(ctx);
+        }
+        if self.show_about {
+            self.about_window(ctx);
+        }
+        self.confirm_window(ctx);
+        self.clear_history_window(ctx);
+        self.new_profile_window(ctx);
+        self.update_window(ctx);
+    }
+
     fn active_options_line(&self) -> String {
         let s = &self.settings;
         let mut on = Vec::new();
@@ -812,6 +1010,12 @@ impl App {
         }
         if s.sort_enabled {
             on.push("sort by type");
+        }
+        if s.filter_enabled {
+            on.push("filters");
+        }
+        if s.preview {
+            on.push("preview first");
         }
         if s.exit_when_finished {
             on.push("exit when finished");
@@ -956,121 +1160,128 @@ impl App {
 
     fn settings_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_settings;
-        egui::Window::new("Rename, sorting and log settings")
+        egui::Window::new("Settings")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
-                let s = &mut self.settings;
-                ui.heading("Rename the files that are pulled up");
-                egui::Grid::new("rename")
-                    .num_columns(2)
-                    .spacing([8.0, 6.0])
+                let height = (ctx.content_rect().height() - 90.0).max(200.0);
+                egui::ScrollArea::vertical()
+                    .max_height(height)
+                    .min_scrolled_height(height)
                     .show(ui, |ui| {
-                        ui.label("Add before the name:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut s.prefix)
-                                .hint_text("e.g. {folder} - ")
-                                .desired_width(220.0),
-                        );
-                        ui.end_row();
-                        ui.label("Add after the name:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut s.suffix)
-                                .hint_text("e.g. _{n}")
-                                .desired_width(220.0),
-                        );
-                        ui.end_row();
-                    });
-                ui.label(
-                    RichText::new(
-                        "{folder} = the folder the file came from   {n} = 001, 002, 003…",
-                    )
-                    .weak(),
-                );
-                let example = rename_example(&s.prefix, &s.suffix);
-                ui.label(format!("Example: Vacation\\IMG_1.jpg  →  {example}"));
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.heading("Sort by type");
-                    ui.checkbox(
-                        &mut s.sort_enabled,
-                        "after pulling, move files into these folders",
-                    );
-                });
-                ui.add_enabled_ui(s.sort_enabled, |ui| {
-                    let mut remove = None;
-                    egui::Grid::new("categories")
-                        .num_columns(3)
-                        .spacing([8.0, 4.0])
-                        .show(ui, |ui| {
-                            ui.strong("Folder");
-                            ui.strong("File types");
-                            ui.end_row();
-                            for (i, c) in s.categories.iter_mut().enumerate() {
-                                ui.add_sized(
-                                    [120.0, 20.0],
-                                    egui::TextEdit::singleline(&mut c.folder),
+                        let s = &mut self.settings;
+                        ui.heading("Rename the files that are pulled up");
+                        egui::Grid::new("rename")
+                            .num_columns(2)
+                            .spacing([8.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label("Add before the name:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut s.prefix)
+                                        .hint_text("e.g. {folder} - ")
+                                        .desired_width(220.0),
                                 );
-                                ui.add_sized(
-                                    [380.0, 20.0],
-                                    egui::TextEdit::singleline(&mut c.extensions),
-                                );
-                                if ui.small_button("✖").on_hover_text("Remove").clicked() {
-                                    remove = Some(i);
-                                }
                                 ui.end_row();
-                            }
-                        });
-                    if let Some(i) = remove {
-                        s.categories.remove(i);
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.button("Add folder").clicked() {
-                            s.categories.push(suction::Category {
-                                folder: "New folder".into(),
-                                extensions: String::new(),
+                                ui.label("Add after the name:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut s.suffix)
+                                        .hint_text("e.g. _{n}")
+                                        .desired_width(220.0),
+                                );
+                                ui.end_row();
                             });
-                        }
-                        if ui.button("Reset to defaults").clicked() {
-                            s.categories = default_categories();
-                        }
-                    });
-                    ui.label(
+                        ui.label(
+                            RichText::new(
+                                "{folder} = the folder the file came from   {n} = 001, 002, 003…",
+                            )
+                            .weak(),
+                        );
+                        let example = rename_example(&s.prefix, &s.suffix);
+                        ui.label(format!("Example: Vacation\\IMG_1.jpg  →  {example}"));
+
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.heading("Sort by type");
+                            ui.checkbox(
+                                &mut s.sort_enabled,
+                                "after pulling, move files into these folders",
+                            );
+                        });
+                        ui.add_enabled_ui(s.sort_enabled, |ui| {
+                            let mut remove = None;
+                            egui::Grid::new("categories")
+                                .num_columns(3)
+                                .spacing([8.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.strong("Folder");
+                                    ui.strong("File types");
+                                    ui.end_row();
+                                    for (i, c) in s.categories.iter_mut().enumerate() {
+                                        ui.add_sized(
+                                            [120.0, 20.0],
+                                            egui::TextEdit::singleline(&mut c.folder),
+                                        );
+                                        ui.add_sized(
+                                            [380.0, 20.0],
+                                            egui::TextEdit::singleline(&mut c.extensions),
+                                        );
+                                        if ui.small_button("✖").on_hover_text("Remove").clicked()
+                                        {
+                                            remove = Some(i);
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                            if let Some(i) = remove {
+                                s.categories.remove(i);
+                            }
+                            ui.horizontal(|ui| {
+                                if ui.button("Add folder").clicked() {
+                                    s.categories.push(suction::Category {
+                                        folder: "New folder".into(),
+                                        extensions: String::new(),
+                                    });
+                                }
+                                if ui.button("Reset to defaults").clicked() {
+                                    s.categories = default_categories();
+                                }
+                            });
+                            ui.label(
                         RichText::new(
                             "These folders are left alone the next time you pull the same folder.",
                         )
                         .weak(),
                     );
-                });
+                        });
 
-                ui.add_space(10.0);
-                ui.separator();
-                ui.heading("Safety");
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut s.confirm_large, "Ask before moving more than");
-                    ui.add_enabled(
-                        s.confirm_large,
-                        egui::DragValue::new(&mut s.confirm_over)
-                            .range(1..=1_000_000)
-                            .speed(10),
-                    );
-                    ui.label("files");
-                });
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.heading("Safety");
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut s.confirm_large, "Ask before moving more than");
+                            ui.add_enabled(
+                                s.confirm_large,
+                                egui::DragValue::new(&mut s.confirm_over)
+                                    .range(1..=1_000_000)
+                                    .speed(10),
+                            );
+                            ui.label("files");
+                        });
 
-                ui.add_space(10.0);
-                ui.separator();
-                ui.heading("Log files");
-                ui.checkbox(&mut s.log_moves, "Log moved and removed files");
-                ui.checkbox(&mut s.log_errors, "Log errors");
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(suction::display(&logfile::log_dir())).weak());
-                    if ui.small_button("Open").clicked() {
-                        logfile::open_folder(&logfile::log_dir());
-                    }
-                });
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.heading("Log files");
+                        ui.checkbox(&mut s.log_moves, "Log moved and removed files");
+                        ui.checkbox(&mut s.log_errors, "Log errors");
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(suction::display(&logfile::log_dir())).weak());
+                            if ui.small_button("Open").clicked() {
+                                logfile::open_folder(&logfile::log_dir());
+                            }
+                        });
+                    });
             });
         self.show_settings = open;
     }
@@ -1290,6 +1501,74 @@ fn set_readable_colors(ctx: &egui::Context) {
     });
 }
 
+/// The filters, under the toolbar: one line while they are off, two when on.
+fn filter_strip(ui: &mut egui::Ui, s: &mut Settings) {
+    let f = &mut s.filters;
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut s.filter_enabled, "Filters")
+            .on_hover_text("Only pull up some of the files. The others stay in their folders.");
+        if !s.filter_enabled {
+            ui.label(RichText::new("off: all files are pulled up").weak());
+            return;
+        }
+        ui.separator();
+        ui.radio_value(&mut f.types, TypeFilter::All, "All types");
+        ui.radio_value(&mut f.types, TypeFilter::Only, "Only these:");
+        ui.radio_value(&mut f.types, TypeFilter::Skip, "All except:");
+        ui.add_enabled_ui(f.types != TypeFilter::All, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut f.extensions)
+                    .hint_text("File types, e.g. mp4, mkv, srt")
+                    .desired_width(300.0),
+            );
+            ui.menu_button("Add…", |ui| {
+                for c in &s.categories {
+                    if ui.button(&c.folder).on_hover_text(&c.extensions).clicked() {
+                        if !f.extensions.trim().is_empty() {
+                            f.extensions += ", ";
+                        }
+                        f.extensions += &c.extensions;
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Adds a whole group of types, such as Images or Movies");
+        });
+    });
+    if !s.filter_enabled {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        for (label, mb) in [
+            ("Skip files smaller than", &mut f.min_mb),
+            ("or larger than", &mut f.max_mb),
+        ] {
+            ui.label(label);
+            let size = egui::DragValue::new(mb)
+                .range(0.0..=1_000_000.0)
+                .speed(1.0)
+                .max_decimals(2)
+                .custom_formatter(|n, _| {
+                    if n > 0.0 {
+                        format!("{n} MB")
+                    } else {
+                        "no limit".into()
+                    }
+                })
+                .custom_parser(|t| t.to_lowercase().replace("mb", "").trim().parse().ok());
+            ui.add(size)
+                .on_hover_text("Click to type a size in MB, or drag. 0 means no limit.");
+        }
+        ui.separator();
+        ui.label("Leave these folders alone:");
+        ui.add(
+            egui::TextEdit::singleline(&mut f.skip_folders)
+                .hint_text("e.g. Sample, Extras")
+                .desired_width(260.0),
+        );
+    });
+}
+
 /// What IMG_1.jpg from the Vacation folder would be called.
 fn rename_example(prefix: &str, suffix: &str) -> String {
     let fill =
@@ -1338,7 +1617,7 @@ fn size_text(bytes: u64) -> String {
 }
 
 /// 1240 -> "1,240"
-fn group_digits(n: usize) -> String {
+pub fn group_digits(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
@@ -1374,6 +1653,15 @@ impl eframe::App for App {
                     } else {
                         self.show_window(ctx);
                         self.confirm = Some(req);
+                    }
+                }
+                Msg::Preview(request) => {
+                    if self.cancel.load(Ordering::Relaxed) {
+                        let _ = request.reply.send(None);
+                    } else {
+                        self.show_window(ctx);
+                        self.show_settings = false; // it would cover the preview
+                        self.preview = Some(Preview::new(request));
                     }
                 }
                 Msg::UndoLeft(entry) => {
@@ -1432,7 +1720,7 @@ impl eframe::App for App {
         }
 
         // The worker doesn't wake the window at every file; look regularly instead.
-        if self.busy {
+        if self.busy && self.preview.is_none() {
             ctx.request_repaint_after(Duration::from_millis(60));
         }
     }
@@ -1468,6 +1756,21 @@ impl eframe::App for App {
             self.toolbar(ui, frame);
             ui.add_space(5.0);
         });
+        if let Some(preview) = &mut self.preview {
+            // The preview gets all the room there is.
+            let mut done = false;
+            egui::CentralPanel::default_margins().show(ui, |ui| done = preview.show(ui));
+            if done {
+                self.preview = None;
+            }
+            self.windows(&ctx);
+            return;
+        }
+        egui::Panel::top("filters").show(ui, |ui| {
+            ui.add_space(4.0);
+            filter_strip(ui, &mut self.settings);
+            ui.add_space(4.0);
+        });
         if self.busy {
             egui::Panel::top("progress").show(ui, |ui| {
                 ui.add_space(5.0);
@@ -1482,15 +1785,7 @@ impl eframe::App for App {
             .show(ui, |ui| self.log_panel(ui));
         egui::CentralPanel::default_margins().show(ui, |ui| self.drop_area(ui, frame, hovering));
 
-        if self.show_settings {
-            self.settings_window(&ctx);
-        }
-        if self.show_about {
-            self.about_window(&ctx);
-        }
-        self.confirm_window(&ctx);
-        self.clear_history_window(&ctx);
-        self.update_window(&ctx);
+        self.windows(&ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

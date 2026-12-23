@@ -1,13 +1,10 @@
 # To do
 
-Ideas for later versions, most useful first.
+Nothing planned right now.
 
-- **Preview before moving.** Show what a run would do (files moved, renames,
-  duplicates, folders removed) and allow unticking items before it starts.
-- **Filters.** Pull up only some files, or skip some, by type, size or folder
-  name.
-- **Saved profiles.** Named sets of options, picked from the toolbar, such as
-  "Photos: sort and mark duplicates".
+## Parked
+
 - **Watched folders.** Pull files up automatically when new subfolders appear.
-  Only after the preview and filters, and it must wait until files are fully
-  written.
+  Parked because nobody is there to check an automatic run, and a mistake (such
+  as moving files that are still being written, or that another program
+  manages) could do real harm. Look at it again if users ask for it.

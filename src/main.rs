@@ -19,6 +19,7 @@ mod app;
 mod history;
 mod logfile;
 mod migrate;
+mod preview;
 mod settings;
 mod single_instance;
 mod suction;
@@ -29,6 +30,7 @@ mod context_menu;
 #[cfg(windows)]
 mod tray;
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use eframe::egui;
@@ -59,7 +61,7 @@ fn main() -> eframe::Result {
         if a == "--tray" {
             args.start_hidden = true;
         } else {
-            args.folders.push(PathBuf::from(a));
+            args.folders.push(folder_argument(a));
         }
     }
 
@@ -99,4 +101,29 @@ pub fn decode_png(png: &[u8]) -> (Vec<u8>, u32, u32) {
         .to_rgba8();
     let (w, h) = img.dimensions();
     (img.into_raw(), w, h)
+}
+
+/// A folder from the command line. For the root of a drive, the Explorer menu passes
+/// `"D:\"`, where the backslash turns the closing quote into part of the text: `D:"`.
+fn folder_argument(arg: OsString) -> PathBuf {
+    match arg.to_str().and_then(|s| s.strip_suffix('"')) {
+        Some(drive) => format!("{drive}\\").into(),
+        None => arg.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drive_roots_from_explorer() {
+        for (arg, folder) in [
+            ("D:\"", "D:\\"),
+            ("D:\\", "D:\\"),
+            ("C:\\Été 2026", "C:\\Été 2026"),
+        ] {
+            assert_eq!(folder_argument(arg.into()), PathBuf::from(folder));
+        }
+    }
 }

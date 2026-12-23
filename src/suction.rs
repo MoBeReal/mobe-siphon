@@ -50,11 +50,80 @@ impl Category {
     }
 
     fn matches(&self, ext: &str) -> bool {
-        self.extensions
-            .split([',', ' ', ';'])
-            .map(|e| e.trim().trim_start_matches('.'))
-            .any(|e| !e.is_empty() && e.eq_ignore_ascii_case(ext))
+        extension_in(&self.extensions, ext)
     }
+}
+
+/// Is `ext` in a list like "jpg, .png; gif"?
+fn extension_in(list: &str, ext: &str) -> bool {
+    list.split([',', ' ', ';'])
+        .map(|e| e.trim().trim_start_matches('.'))
+        .any(|e| !e.is_empty() && e.eq_ignore_ascii_case(ext))
+}
+
+/// What the list of file types in [`Filters`] means.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TypeFilter {
+    #[default]
+    All,
+    /// Only pull up the listed types.
+    Only,
+    /// Pull up everything except the listed types.
+    Skip,
+}
+
+/// Which files in the subfolders are pulled up. The others stay where they are.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Filters {
+    pub types: TypeFilter,
+    /// Like [`Category::extensions`]. When empty, all types are pulled up.
+    pub extensions: String,
+    /// Skip files smaller / larger than this; 0 means no limit.
+    pub min_mb: f64,
+    pub max_mb: f64,
+    /// Names of subfolders to leave alone, separated by commas.
+    pub skip_folders: String,
+}
+
+impl Filters {
+    fn wants(&self, path: &Path) -> bool {
+        let listed = |p: &Path| {
+            p.extension()
+                .is_some_and(|e| extension_in(&self.extensions, &e.to_string_lossy()))
+        };
+        let type_ok = match self.types {
+            _ if self.extensions.trim().is_empty() => true,
+            TypeFilter::All => true,
+            TypeFilter::Only => listed(path),
+            TypeFilter::Skip => !listed(path),
+        };
+        if !type_ok || (self.min_mb <= 0.0 && self.max_mb <= 0.0) {
+            return type_ok;
+        }
+        let Ok(size) = fs::symlink_metadata(path).map(|m| m.len() as f64 / (1024.0 * 1024.0))
+        else {
+            return true; // the problem is reported when the file is pulled up
+        };
+        size >= self.min_mb && (self.max_mb <= 0.0 || size <= self.max_mb)
+    }
+
+    fn skips_folder(&self, dir: &Path) -> bool {
+        let name = lower_name(dir);
+        self.skip_folders.split([',', ';']).any(|f| {
+            let f = f.trim();
+            !f.is_empty() && f.to_lowercase() == name
+        })
+    }
+}
+
+/// What the user left ticked in the preview. Nothing else is touched.
+#[derive(Debug, Default, Clone)]
+pub struct Approved {
+    /// Files to move or rename, and empty folders to remove.
+    pub paths: HashSet<PathBuf>,
+    /// The ones that were shown as duplicates to remove (also in `paths`).
+    pub removals: HashSet<PathBuf>,
 }
 
 pub fn default_categories() -> Vec<Category> {
@@ -104,6 +173,26 @@ pub struct Options {
     pub suffix: String,
     /// Sort the files in the folder into these folders after pulling them up.
     pub sort: Option<Vec<Category>>,
+    pub filters: Option<Filters>,
+    /// Set after a preview: only do what was approved there.
+    pub approved: Option<Approved>,
+}
+
+impl Options {
+    fn skips_folder(&self, dir: &Path) -> bool {
+        self.filters.as_ref().is_some_and(|f| f.skips_folder(dir))
+    }
+
+    /// Do the filters let this file through?
+    fn wants(&self, path: &Path) -> bool {
+        self.filters.as_ref().is_none_or(|f| f.wants(path))
+    }
+
+    fn approves(&self, path: &Path) -> bool {
+        self.approved
+            .as_ref()
+            .is_none_or(|a| a.paths.contains(path))
+    }
 }
 
 impl Default for Options {
@@ -114,6 +203,8 @@ impl Default for Options {
             prefix: String::new(),
             suffix: String::new(),
             sort: None,
+            filters: None,
+            approved: None,
         }
     }
 }
@@ -131,17 +222,6 @@ const JUNK_FILES: [&str; 5] = [
 pub fn is_junk(path: &Path) -> bool {
     path.file_name()
         .is_some_and(|n| JUNK_FILES.contains(&n.to_string_lossy().to_lowercase().as_str()))
-}
-
-/// True if the folder is empty or holds only junk files.
-fn only_junk(dir: &Path) -> std::io::Result<bool> {
-    for item in fs::read_dir(dir)? {
-        let item = item?;
-        if item.file_type()?.is_dir() || !is_junk(&item.path()) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 /// How duplicate files and empty folders are removed.
@@ -200,6 +280,9 @@ pub struct Move {
 pub struct Duplicate {
     pub path: PathBuf,
     pub recycled: bool,
+    /// The file it was a copy of.
+    #[serde(default)]
+    pub same_as: PathBuf,
 }
 
 /// Everything one run did, so it can be reported, saved and undone.
@@ -219,6 +302,8 @@ pub struct Report {
     pub removed_dirs: Vec<PathBuf>,
     /// Sorting folders (Images, Music, ...) this run created.
     pub created_dirs: Vec<PathBuf>,
+    /// Files the filters left where they were.
+    pub filtered: usize,
     pub errors: usize,
     /// The run was stopped with Cancel before the end.
     pub canceled: bool,
@@ -355,7 +440,16 @@ pub struct Scan {
 /// Counts the files and subfolders a run would pull from, using the same rules.
 /// Stops early when canceled, so check `hooks.cancel` before using the result.
 pub fn scan(root: &Path, opts: &Options, hooks: &mut Hooks) -> Scan {
-    fn walk(dir: &Path, scan: &mut Scan, progress: &mut Progress, hooks: &mut Hooks) {
+    fn walk(
+        dir: &Path,
+        opts: &Options,
+        scan: &mut Scan,
+        progress: &mut Progress,
+        hooks: &mut Hooks,
+    ) {
+        if opts.skips_folder(dir) {
+            return;
+        }
         scan.folders += 1;
         progress.start_file(dir);
         (hooks.progress)(progress);
@@ -367,9 +461,10 @@ pub fn scan(root: &Path, opts: &Options, hooks: &mut Hooks) -> Scan {
                 return;
             }
             if e.is_dir {
-                walk(&e.path, scan, progress, hooks);
+                walk(&e.path, opts, scan, progress, hooks);
             } else if !(e.is_link && fs::metadata(&e.path).is_ok_and(|m| m.is_dir()))
                 && !is_junk(&e.path)
+                && opts.wants(&e.path)
             {
                 scan.files += 1;
                 progress.done = scan.files;
@@ -386,7 +481,7 @@ pub fn scan(root: &Path, opts: &Options, hooks: &mut Hooks) -> Scan {
             .iter()
             .filter(|e| e.is_dir && !skip.contains(&lower_name(&e.path)))
         {
-            walk(&e.path, &mut scan, &mut progress, hooks);
+            walk(&e.path, opts, &mut scan, &mut progress, hooks);
         }
     }
     scan
@@ -408,8 +503,8 @@ fn lower_name(p: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// Runs suction on `root` (already validated). `files` is the count from
-/// [`scan`], for the progress bar.
+/// [`run_with`] without a preview before it, for the tests.
+#[cfg(test)]
 pub fn run(
     root: &Path,
     opts: &Options,
@@ -417,23 +512,254 @@ pub fn run(
     remover: &mut dyn Remover,
     hooks: &mut Hooks,
 ) -> Report {
-    let mut r = Run {
-        root,
-        opts,
-        remover,
-        hooks,
-        files,
-        progress: Progress::default(),
-        report: Report {
-            root: root.to_path_buf(),
-            ..Default::default()
-        },
-        known: HashMap::new(),
-        prints: Fingerprints::default(),
-        counter: 0,
-    };
+    run_with(root, opts, files, Fingerprints::default(), remover, hooks)
+}
+
+/// Runs suction on `root` (already validated). `files` is the count from
+/// [`scan`], for the progress bar; `prints` are the fingerprints a preview
+/// already collected.
+pub fn run_with(
+    root: &Path,
+    opts: &Options,
+    files: usize,
+    prints: Fingerprints,
+    remover: &mut dyn Remover,
+    hooks: &mut Hooks,
+) -> Report {
+    let mut r = Run::new(root, opts, files, prints, remover, hooks);
     r.go();
     r.report
+}
+
+/// One line of the preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanItem {
+    pub source: PathBuf,
+    pub action: Action,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Pull a file up (and perhaps rename or sort it).
+    Pull {
+        to: PathBuf,
+    },
+    /// Rename or sort a file that is already in the folder.
+    Change {
+        to: PathBuf,
+    },
+    RemoveDuplicate {
+        same_as: PathBuf,
+    },
+    RemoveFolder,
+}
+
+/// What a run would do. Made by going through a real run without touching any
+/// file, so the two can't disagree.
+pub struct Plan {
+    pub items: Vec<PlanItem>,
+    /// Files the filters leave where they are.
+    pub filtered: usize,
+    /// Pass these to [`run_with`], so large files aren't read again.
+    pub prints: Fingerprints,
+}
+
+pub fn plan(root: &Path, opts: &Options, files: usize, hooks: &mut Hooks) -> Plan {
+    let log = &mut *hooks.log;
+    let mut errors_only = |kind: Kind, line: String| {
+        if kind == Kind::Error {
+            log(kind, line);
+        }
+    };
+    let mut hooks = Hooks {
+        log: &mut errors_only,
+        progress: &mut *hooks.progress,
+        cancel: hooks.cancel,
+    };
+    let mut remover = PretendRemover;
+    let mut r = Run::new(
+        root,
+        opts,
+        files,
+        Fingerprints::default(),
+        &mut remover,
+        &mut hooks,
+    );
+    r.pretend = Some(Pretend::default());
+    r.go();
+    let (report, mut prints) = (r.report, r.prints);
+    prints.pretended.clear();
+
+    // A file can move twice (up, then into Images): show only where it ends up.
+    let mut items: Vec<PlanItem> = Vec::new();
+    let mut at: HashMap<PathBuf, usize> = HashMap::new();
+    for m in report.moves {
+        let i = at.remove(&m.from).unwrap_or(items.len());
+        at.insert(m.to.clone(), i);
+        if i == items.len() {
+            let action = if m.from.parent() == Some(root) {
+                Action::Change { to: m.to }
+            } else {
+                Action::Pull { to: m.to }
+            };
+            items.push(PlanItem {
+                source: m.from,
+                action,
+            });
+        } else if let Action::Pull { to } | Action::Change { to } = &mut items[i].action {
+            *to = m.to;
+        }
+    }
+    items.extend(report.duplicates.into_iter().map(|d| PlanItem {
+        source: d.path,
+        action: Action::RemoveDuplicate { same_as: d.same_as },
+    }));
+    items.sort_by_cached_key(|i| i.source.to_string_lossy().to_lowercase());
+    items.extend(report.removed_dirs.into_iter().map(|source| PlanItem {
+        source,
+        action: Action::RemoveFolder,
+    }));
+    Plan {
+        items,
+        filtered: report.filtered,
+        prints,
+    }
+}
+
+/// For previews: says yes and does nothing.
+struct PretendRemover;
+
+impl Remover for PretendRemover {
+    fn remove(&mut self, _path: &Path) -> Result<(), String> {
+        Ok(())
+    }
+    fn recoverable(&self) -> bool {
+        true
+    }
+}
+
+/// What a preview has "done" so far, on top of what is really on the disk.
+#[derive(Default)]
+struct Pretend {
+    gone: HashSet<PathBuf>,
+    added: HashMap<PathBuf, PathBuf>,
+}
+
+impl Pretend {
+    /// Windows treats Photo.jpg and photo.jpg as the same name.
+    fn key(p: &Path) -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(p.to_string_lossy().to_lowercase())
+        } else {
+            p.to_path_buf()
+        }
+    }
+
+    fn remove(&mut self, p: &Path) {
+        let key = Self::key(p);
+        self.added.remove(&key);
+        self.gone.insert(key);
+    }
+
+    fn add(&mut self, p: &Path) {
+        let key = Self::key(p);
+        self.gone.remove(&key);
+        self.added.insert(key, p.to_path_buf());
+    }
+}
+
+impl<'a, 'h> Run<'a, 'h> {
+    fn new(
+        root: &'a Path,
+        opts: &'a Options,
+        files: usize,
+        mut prints: Fingerprints,
+        remover: &'a mut dyn Remover,
+        hooks: &'a mut Hooks<'h>,
+    ) -> Self {
+        prints.forget_changed_files();
+        Run {
+            root,
+            opts,
+            remover,
+            hooks,
+            files,
+            progress: Progress::default(),
+            report: Report {
+                root: root.to_path_buf(),
+                ..Default::default()
+            },
+            known: HashMap::new(),
+            prints,
+            counter: 0,
+            pretend: None,
+            ours: HashSet::new(),
+        }
+    }
+
+    /// Is there something at this path (in a preview: would there be)?
+    fn exists(&self, path: &Path) -> bool {
+        if let Some(p) = &self.pretend {
+            let key = Pretend::key(path);
+            if p.added.contains_key(&key) {
+                return true;
+            }
+            if p.gone.contains(&key) {
+                return false;
+            }
+        }
+        path.symlink_metadata().is_ok()
+    }
+
+    /// `dir/name`, or `dir/stem (1).ext`, `dir/stem (2).ext`, ... if taken.
+    fn free_target(&self, dir: &Path, name: &str) -> PathBuf {
+        let first = dir.join(name);
+        if !self.exists(&first) {
+            return first;
+        }
+        let (stem, ext) = split_name(name);
+        (1u32..)
+            .map(|i| dir.join(format!("{stem} ({i}){ext}")))
+            .find(|p| !self.exists(p))
+            .expect("a free name exists")
+    }
+
+    /// True if the folder is empty or holds only junk files.
+    fn only_junk(&self, dir: &Path) -> std::io::Result<bool> {
+        for item in fs::read_dir(dir)? {
+            let item = item?;
+            if self.exists(&item.path()) && (item.file_type()?.is_dir() || !is_junk(&item.path())) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The files now in the folder (in a preview: that would be there).
+    fn files_in_root(&self) -> std::io::Result<Vec<PathBuf>> {
+        let mut files: Vec<PathBuf> = sorted_entries(self.root)?
+            .into_iter()
+            .filter(|e| !e.is_dir && !e.is_link)
+            .map(|e| e.path)
+            .collect();
+        if let Some(p) = &self.pretend {
+            files.retain(|f| !p.gone.contains(&Pretend::key(f)));
+            files.extend(
+                p.added
+                    .values()
+                    .filter(|f| f.parent() == Some(self.root))
+                    .cloned(),
+            );
+            files.sort_by_key(|f| lower_name(f));
+        }
+        Ok(files)
+    }
+
+    /// After a preview, a file that was already in the folder may only be renamed
+    /// or sorted if it was approved. Files this run pulled up always may.
+    fn may_change(&self, path: &Path) -> bool {
+        self.opts.approves(path) || self.ours.contains(path)
+    }
 }
 
 struct Run<'a, 'h> {
@@ -450,6 +776,10 @@ struct Run<'a, 'h> {
     /// Content fingerprints, so each file is read at most once per run.
     prints: Fingerprints,
     counter: u32,
+    /// Set for a preview: nothing on the disk is changed.
+    pretend: Option<Pretend>,
+    /// Where the files are that this run moved.
+    ours: HashSet<PathBuf>,
 }
 
 impl Run<'_, '_> {
@@ -575,6 +905,9 @@ impl Run<'_, '_> {
         if self.opts.sort.is_some() {
             parts.push(format!("{} file(s) sorted", rep.sorted));
         }
+        if self.opts.filters.is_some() {
+            parts.push(format!("{} file(s) left out by the filters", rep.filtered));
+        }
         parts.push(format!("{} error(s)", rep.errors));
         let word = if self.report.canceled {
             "Canceled"
@@ -585,6 +918,13 @@ impl Run<'_, '_> {
     }
 
     fn process_dir(&mut self, dir: &Path) {
+        if self.opts.skips_folder(dir) {
+            self.info(format!(
+                "Folder left alone by the filters: {}",
+                display(dir)
+            ));
+            return;
+        }
         self.info(format!("Directory: {}", display(dir)));
         let entries = match sorted_entries(dir) {
             Ok(e) => e,
@@ -602,6 +942,10 @@ impl Run<'_, '_> {
                 self.info(format!("Skipping linked folder: {}", display(&e.path)));
             } else if is_junk(&e.path) {
                 // Thumbs.db, desktop.ini...: not worth pulling up.
+            } else if !self.opts.wants(&e.path) {
+                self.report.filtered += 1;
+            } else if !self.opts.approves(&e.path) {
+                // Unticked in the preview, or new since then.
             } else {
                 self.start_file(&e.path);
                 self.pull_file(&e.path);
@@ -612,10 +956,10 @@ impl Run<'_, '_> {
             }
         }
 
-        if !self.opts.remove_empty_dirs || self.canceled() {
+        if !self.opts.remove_empty_dirs || !self.opts.approves(dir) || self.canceled() {
             return;
         }
-        match only_junk(dir) {
+        match self.only_junk(dir) {
             Ok(true) => match self.remover.remove(dir) {
                 Ok(()) => {
                     let how = if self.remover.recoverable() {
@@ -627,6 +971,9 @@ impl Run<'_, '_> {
                         Kind::Removed,
                         format!("Empty folder {how}: {}", display(dir)),
                     );
+                    if let Some(p) = &mut self.pretend {
+                        p.remove(dir);
+                    }
                     self.report.removed_dirs.push(dir.to_path_buf());
                 }
                 Err(e) => self.error(format!(
@@ -658,8 +1005,15 @@ impl Run<'_, '_> {
             return;
         }
 
+        // After a preview, only remove what was shown there as a duplicate.
+        let may_remove = self
+            .opts
+            .approved
+            .as_ref()
+            .is_none_or(|a| a.removals.contains(source));
         if let Some(original) = &original
             && mode == Duplicates::Remove
+            && may_remove
         {
             match self.remover.remove(source) {
                 Ok(()) => {
@@ -677,9 +1031,13 @@ impl Run<'_, '_> {
                             display(original)
                         ),
                     );
+                    if let Some(p) = &mut self.pretend {
+                        p.remove(source);
+                    }
                     self.report.duplicates.push(Duplicate {
                         path: source.to_path_buf(),
                         recycled,
+                        same_as: original.clone(),
                     });
                 }
                 Err(e) => self.error(format!(
@@ -694,15 +1052,16 @@ impl Run<'_, '_> {
             return;
         };
         if let Some(original) = &original
+            && mode == Duplicates::Mark
             && let Some(size) = size
         {
             // Mark mode: the copy already in the folder gets the tag too (once).
             self.mark_existing(original, size);
             name = with_tag(&name);
         }
-        let target = free_target(self.root, &name);
+        let target = self.free_target(self.root, &name);
         if self.move_file(source, &target) {
-            if original.is_some() {
+            if original.is_some() && mode == Duplicates::Mark {
                 self.report.marked += 1;
             } else if mode != Duplicates::Keep
                 && let Some(size) = size
@@ -716,16 +1075,16 @@ impl Run<'_, '_> {
     /// Returns where the file is now (None if it couldn't be renamed).
     fn mark_existing(&mut self, path: &Path, size: u64) -> Option<PathBuf> {
         let name = path.file_name()?.to_string_lossy().into_owned();
-        if has_tag(&name) {
+        if has_tag(&name) || !self.may_change(path) {
             return Some(path.to_path_buf());
         }
-        let target = free_target(path.parent()?, &with_tag(&name));
+        let target = self.free_target(path.parent()?, &with_tag(&name));
         if !self.move_file_as("Marked as duplicate", path, &target) {
             return None;
         }
         self.report.renamed += 1;
         self.report.marked += 1;
-        if let Some(quick) = self.prints.quick.get(&target)
+        if let Some(quick) = self.prints.quick.get(self.prints.real(&target))
             && let Some(group) = self
                 .known
                 .get_mut(&size)
@@ -850,13 +1209,23 @@ impl Run<'_, '_> {
     fn move_file_as(&mut self, verb: &str, source: &Path, target: &Path) -> bool {
         // fs::rename silently replaces an existing file, so free_target must have
         // found a free name; check again right before moving.
-        if target.symlink_metadata().is_ok() {
+        if self.exists(target) {
             self.error(format!("{} already exists, skipped.", display(target)));
             return false;
         }
-        match fs::rename(source, target) {
+        let result = match &mut self.pretend {
+            Some(p) => {
+                p.remove(source);
+                p.add(target);
+                Ok(())
+            }
+            None => fs::rename(source, target),
+        };
+        match result {
             Ok(()) => {
-                self.prints.moved(source, target);
+                self.prints.moved(source, target, self.pretend.is_some());
+                self.ours.remove(source);
+                self.ours.insert(target.to_path_buf());
                 (self.hooks.log)(
                     Kind::Moved,
                     format!("{verb}: {}  ->  {}", display(source), display(target)),
@@ -877,23 +1246,19 @@ impl Run<'_, '_> {
     /// Moves the files in the folder into Images, Music, ... by extension.
     fn sort_root(&mut self, categories: &[Category]) {
         let root = self.root;
-        let entries = match sorted_entries(root) {
-            Ok(e) => e,
+        let mut files = match self.files_in_root() {
+            Ok(files) => files,
             Err(e) => return self.error(format!("cannot read {}: {e}", display(root))),
         };
-        let files: Vec<Entry> = entries
-            .into_iter()
-            .filter(|e| !e.is_dir && !e.is_link)
-            .collect();
+        files.retain(|f| self.may_change(f));
         self.start_stage(Stage::Sorting, files.len());
-        for (i, e) in files.into_iter().enumerate() {
+        for (i, file) in files.into_iter().enumerate() {
             if self.canceled() {
                 return;
             }
             self.progress.done = i;
-            self.start_file(&e.path);
-            let ext = e
-                .path
+            self.start_file(&file);
+            let ext = file
                 .extension()
                 .map(|x| x.to_string_lossy().into_owned())
                 .unwrap_or_default();
@@ -907,26 +1272,28 @@ impl Run<'_, '_> {
                 continue;
             };
             let dest = root.join(clean_name(&cat.folder));
-            if !dest.is_dir() {
-                if dest.symlink_metadata().is_ok() {
+            if !dest.is_dir() && !self.report.created_dirs.contains(&dest) {
+                if self.exists(&dest) {
                     self.error(format!(
                         "{} exists but is not a folder; not sorting into it.",
                         display(&dest)
                     ));
                     continue;
                 }
-                if let Err(err) = fs::create_dir(&dest) {
+                if self.pretend.is_none()
+                    && let Err(err) = fs::create_dir(&dest)
+                {
                     self.error(format!("could not create {}: {err}", display(&dest)));
                     continue;
                 }
                 self.info(format!("Created sorting folder: {}", display(&dest)));
                 self.report.created_dirs.push(dest.clone());
             }
-            let Some(name) = e.path.file_name() else {
+            let Some(name) = file.file_name() else {
                 continue;
             };
-            let target = free_target(&dest, &name.to_string_lossy());
-            if self.move_file(&e.path, &target) {
+            let target = self.free_target(&dest, &name.to_string_lossy());
+            if self.move_file(&file, &target) {
                 self.report.sorted += 1;
             }
         }
@@ -971,11 +1338,15 @@ struct SameSize {
 /// BLAKE3 fingerprints of file contents, remembered per path so that each
 /// file is read at most once in a run, however often it is compared.
 #[derive(Default)]
-struct Fingerprints {
+pub struct Fingerprints {
     /// Start and end of the file (the whole file when it is small).
     quick: HashMap<PathBuf, blake3::Hash>,
     /// The whole file.
     full: HashMap<PathBuf, blake3::Hash>,
+    /// Size and date of each file when it was read, to notice later changes.
+    read_as: HashMap<PathBuf, (u64, std::time::SystemTime)>,
+    /// In a preview: where a file that was only "moved" really is.
+    pretended: HashMap<PathBuf, PathBuf>,
 }
 
 /// Told before each piece of a file is read: the file, bytes read so far and
@@ -986,6 +1357,33 @@ type OnRead<'a> = dyn FnMut(&Path, u64, u64) -> bool + 'a;
 const SAMPLE: u64 = 64 * 1024;
 
 impl Fingerprints {
+    /// Where the file really is.
+    fn real<'p>(&'p self, path: &'p Path) -> &'p Path {
+        self.pretended.get(path).map_or(path, PathBuf::as_path)
+    }
+
+    /// Notes a file's size and date just before it is read.
+    fn note(&mut self, path: &Path) {
+        if let Ok(m) = fs::metadata(path)
+            && let Ok(date) = m.modified()
+        {
+            self.read_as
+                .entry(path.to_path_buf())
+                .or_insert((m.len(), date));
+        }
+    }
+
+    /// Drops what is known about files that changed since they were read.
+    fn forget_changed_files(&mut self) {
+        let read_as = &mut self.read_as;
+        read_as.retain(|path, seen| {
+            fs::metadata(path)
+                .is_ok_and(|m| m.modified().is_ok_and(|date| (m.len(), date) == *seen))
+        });
+        self.quick.retain(|path, _| read_as.contains_key(path));
+        self.full.retain(|path, _| read_as.contains_key(path));
+    }
+
     /// Files up to this size are fingerprinted whole straight away.
     fn is_small(size: u64) -> bool {
         size <= 2 * SAMPLE
@@ -997,9 +1395,11 @@ impl Fingerprints {
         size: u64,
         on_read: &mut OnRead,
     ) -> std::io::Result<blake3::Hash> {
+        let path = &self.real(path).to_path_buf();
         if let Some(h) = self.quick.get(path) {
             return Ok(*h);
         }
+        self.note(path);
         let hash = if Self::is_small(size) {
             let h = hash_file(path, on_read)?;
             self.full.insert(path.to_path_buf(), h);
@@ -1020,9 +1420,11 @@ impl Fingerprints {
     }
 
     fn full(&mut self, path: &Path, on_read: &mut OnRead) -> std::io::Result<blake3::Hash> {
+        let path = &self.real(path).to_path_buf();
         if let Some(h) = self.full.get(path) {
             return Ok(*h);
         }
+        self.note(path);
         let h = hash_file(path, on_read)?;
         self.full.insert(path.to_path_buf(), h);
         Ok(h)
@@ -1047,7 +1449,15 @@ impl Fingerprints {
     }
 
     /// Keeps a file's fingerprints when it is moved or renamed.
-    fn moved(&mut self, from: &Path, to: &Path) {
+    fn moved(&mut self, from: &Path, to: &Path, pretend: bool) {
+        if pretend {
+            let real = self
+                .pretended
+                .remove(from)
+                .unwrap_or_else(|| from.to_path_buf());
+            self.pretended.insert(to.to_path_buf(), real);
+            return;
+        }
         for map in [&mut self.quick, &mut self.full] {
             if let Some(h) = map.remove(from) {
                 map.insert(to.to_path_buf(), h);
@@ -1158,19 +1568,6 @@ pub fn clean_chars(s: &str) -> String {
     s.chars()
         .filter(|c| !c.is_control() && !r#"<>:"/\|?*"#.contains(*c))
         .collect()
-}
-
-/// `dir/name`, or `dir/stem (1).ext`, `dir/stem (2).ext`, ... if taken.
-fn free_target(dir: &Path, name: &str) -> PathBuf {
-    let first = dir.join(name);
-    if first.symlink_metadata().is_err() {
-        return first;
-    }
-    let (stem, ext) = split_name(name);
-    (1u32..)
-        .map(|i| dir.join(format!("{stem} ({i}){ext}")))
-        .find(|p| p.symlink_metadata().is_err())
-        .expect("a free name exists")
 }
 
 /// What an undo achieved.
@@ -1312,6 +1709,7 @@ pub fn undo(report: &Report, hooks: &mut Hooks) -> Undone {
             left.duplicates.push(Duplicate {
                 path: path.clone(),
                 recycled: true,
+                same_as: PathBuf::new(),
             });
         }
         for (path, result) in results {
@@ -1334,6 +1732,7 @@ pub fn undo(report: &Report, hooks: &mut Hooks) -> Undone {
                     left.duplicates.push(Duplicate {
                         path,
                         recycled: true,
+                        same_as: PathBuf::new(),
                     });
                 }
             }
@@ -1543,7 +1942,7 @@ mod tests {
         )
     }
 
-    fn run_with(root: &Path, opts: &Options) -> Report {
+    fn run_ok(root: &Path, opts: &Options) -> Report {
         let root = validate(root).unwrap();
         let mut lines = Vec::new();
         let cancel = AtomicBool::new(false);
@@ -1580,7 +1979,7 @@ mod tests {
         touch(&root.join("Subfolder2/Subfolder1/archive.tar.gz"), "gz");
         touch(&root.join("Subfolder2/archive.tar.gz"), "gz2");
 
-        let report = run_with(&root, &Options::default());
+        let report = run_ok(&root, &Options::default());
         assert_eq!(report.moves.len(), 11);
         assert_eq!(report.removed_dirs.len(), 3);
         assert_eq!(
@@ -1644,7 +2043,7 @@ mod tests {
             remove_empty_dirs: false,
             ..Default::default()
         };
-        let report = run_with(&root, &opts);
+        let report = run_ok(&root, &opts);
         assert_eq!(report.removed_dirs.len(), 0);
         assert!(root.join("a/b").is_dir());
         assert!(root.join("f.txt").is_file());
@@ -1664,7 +2063,7 @@ mod tests {
             duplicates: Duplicates::Remove,
             ..Default::default()
         };
-        let report = run_with(&root, &opts);
+        let report = run_ok(&root, &opts);
         assert_eq!(report.duplicates.len(), 3);
         assert_eq!(names(&root), vec!["new.txt", "photo (1).jpg", "photo.jpg"]);
         assert_eq!(
@@ -1690,7 +2089,7 @@ mod tests {
             duplicates: Duplicates::Mark,
             ..Default::default()
         };
-        let report = run_with(&root, &opts);
+        let report = run_ok(&root, &opts);
         assert_eq!(
             names(&root),
             vec![
@@ -1719,7 +2118,7 @@ mod tests {
         touch(&root.join("c_DUPLICATE.jpg"), "same"); // tagged by an earlier run
         touch(&root.join("d.jpg"), "diff");
         touch(&root.join("sub/e.jpg"), "same");
-        let report = run_with(
+        let report = run_ok(
             &root,
             &Options {
                 duplicates: Duplicates::Mark,
@@ -1750,7 +2149,7 @@ mod tests {
         let root = temp_root("remove_root");
         touch(&root.join("a.jpg"), "same");
         touch(&root.join("b.jpg"), "same");
-        let report = run_with(
+        let report = run_ok(
             &root,
             &Options {
                 duplicates: Duplicates::Remove,
@@ -1769,7 +2168,7 @@ mod tests {
         let root = validate(&temp_root("undo_left")).unwrap();
         touch(&root.join("sub/a.txt"), "a");
         touch(&root.join("sub/b.txt"), "b");
-        let report = run_with(&root, &Options::default());
+        let report = run_ok(&root, &Options::default());
         // Something else moves one of the files away before the undo.
         fs::rename(root.join("b.txt"), root.join("elsewhere.txt")).unwrap();
         let mut lines = Vec::new();
@@ -1831,7 +2230,7 @@ mod tests {
         // A moved file keeps its fingerprints (no new read needed).
         let (from, to) = (root.join("big same_a"), root.join("moved"));
         fs::rename(&from, &to).unwrap();
-        prints.moved(&from, &to);
+        prints.moved(&from, &to, false);
         assert!(prints.quick.contains_key(&to) && prints.full.contains_key(&to));
         fs::remove_dir_all(&root).unwrap();
     }
@@ -1844,7 +2243,7 @@ mod tests {
             touch(&root.join("b.txt"), "");
             touch(&root.join("sub/c.txt"), "");
             touch(&root.join("sub/a.txt"), "");
-            let report = run_with(
+            let report = run_ok(
                 &root,
                 &Options {
                     duplicates: mode,
@@ -1870,7 +2269,7 @@ mod tests {
         touch(&root.join("sub/copy of two.bin"), &file("2"));
         touch(&root.join("sub/other copy of two.bin"), &file("2"));
         touch(&root.join("sub/three.bin"), &file("3"));
-        let report = run_with(
+        let report = run_ok(
             &root,
             &Options {
                 duplicates: Duplicates::Mark,
@@ -1889,6 +2288,307 @@ mod tests {
             ]
         );
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Every file below `root` with its content.
+    fn tree(root: &Path) -> Vec<(String, String)> {
+        fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, String)>) {
+            for e in fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+                let name = e
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if e.is_dir() {
+                    out.push((format!("{name}/"), String::new()));
+                    walk(&e, root, out);
+                } else {
+                    out.push((name, fs::read_to_string(&e).unwrap()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out.sort();
+        out
+    }
+
+    fn mixed_folder(name: &str) -> PathBuf {
+        let root = temp_root(name);
+        touch(&root.join("photo.jpg"), "same");
+        touch(&root.join("song.mp3"), "la la");
+        touch(&root.join("a/photo.jpg"), "same");
+        touch(&root.join("a/b/photo.jpg"), "other");
+        touch(&root.join("a/b/notes"), "n");
+        touch(&root.join("c/film.mp4"), "film");
+        touch(&root.join("c/copy.mp4"), "film");
+        touch(&root.join("c/desktop.ini"), "junk");
+        fs::create_dir_all(root.join("empty/inside")).unwrap();
+        validate(&root).unwrap()
+    }
+
+    fn plan_ok(root: &Path, opts: &Options) -> Plan {
+        let cancel = AtomicBool::new(false);
+        let mut log = |k: Kind, l: String| assert!(k != Kind::Error, "{l}");
+        plan(
+            root,
+            opts,
+            0,
+            &mut Hooks {
+                log: &mut log,
+                progress: &mut |_| {},
+                cancel: &cancel,
+            },
+        )
+    }
+
+    fn approve<'a>(items: impl IntoIterator<Item = &'a PlanItem>) -> Approved {
+        let mut a = Approved::default();
+        for i in items {
+            a.paths.insert(i.source.clone());
+            if matches!(i.action, Action::RemoveDuplicate { .. }) {
+                a.removals.insert(i.source.clone());
+            }
+        }
+        a
+    }
+
+    #[test]
+    fn preview_changes_nothing_and_matches_the_run() {
+        for duplicates in [Duplicates::Keep, Duplicates::Remove, Duplicates::Mark] {
+            for (sort, prefix) in [(false, ""), (true, ""), (true, "{folder}-{n} ")] {
+                let root = mixed_folder("preview");
+                let opts = Options {
+                    duplicates,
+                    prefix: prefix.into(),
+                    sort: sort.then(default_categories),
+                    ..Default::default()
+                };
+                let before = tree(&root);
+                let plan = plan_ok(&root, &opts);
+                assert_eq!(tree(&root), before);
+
+                // Working out the result from the preview gives what the run does.
+                let mut expected: HashMap<PathBuf, String> = HashMap::new();
+                for (name, content) in before.iter().filter(|(n, _)| !n.ends_with('/')) {
+                    expected.insert(root.join(name), content.clone());
+                }
+                let mut arrived = HashMap::new();
+                let mut folders = 0;
+                for i in &plan.items {
+                    match &i.action {
+                        Action::Pull { to } | Action::Change { to } => {
+                            arrived.insert(to.clone(), expected.remove(&i.source).unwrap());
+                        }
+                        Action::RemoveDuplicate { .. } => {
+                            expected.remove(&i.source).unwrap();
+                        }
+                        Action::RemoveFolder => folders += 1,
+                    }
+                }
+                expected.remove(&root.join("c/desktop.ini"));
+                expected.extend(arrived);
+                assert_eq!(folders, 5);
+
+                let approved = Options {
+                    approved: Some(approve(&plan.items)),
+                    ..opts
+                };
+                let report = run_ok(&root, &approved);
+                let after: HashMap<PathBuf, String> = tree(&root)
+                    .into_iter()
+                    .filter(|(n, _)| !n.ends_with('/'))
+                    .map(|(n, c)| (root.join(n), c))
+                    .collect();
+                assert_eq!(after, expected, "{duplicates:?} sort={sort} {prefix}");
+                assert_eq!(report.removed_dirs.len(), 5);
+                fs::remove_dir_all(&root).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn unticked_items_and_new_files_are_left_alone() {
+        let root = mixed_folder("untick");
+        let opts = Options {
+            duplicates: Duplicates::Remove,
+            sort: Some(default_categories()),
+            ..Default::default()
+        };
+        let plan = plan_ok(&root, &opts);
+        let keep =
+            ["song.mp3", "a/b/photo.jpg", "c/copy.mp4", "empty/inside"].map(|p| root.join(p));
+        let approved = approve(plan.items.iter().filter(|i| !keep.contains(&i.source)));
+        // These turn up while the preview is open.
+        touch(&root.join("c/new.txt"), "new");
+        touch(&root.join("new.jpg"), "new");
+        run_ok(
+            &root,
+            &Options {
+                approved: Some(approved),
+                ..opts
+            },
+        );
+        let left: Vec<String> = tree(&root).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(
+            left,
+            vec![
+                "Images/",
+                "Images/photo.jpg",
+                "Movies/",
+                "Movies/film.mp4",
+                "a/",
+                "a/b/",
+                "a/b/photo.jpg",
+                "c/",
+                "c/copy.mp4",
+                "c/desktop.ini",
+                "c/new.txt",
+                "empty/",
+                "empty/inside/",
+                "new.jpg",
+                "notes",
+                "song.mp3",
+            ]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A file shown as "move" is never deleted, even if it became a duplicate.
+    #[test]
+    fn only_previewed_duplicates_are_removed() {
+        let root = temp_root("became_dup");
+        touch(&root.join("sub/a.txt"), "text");
+        let root = validate(&root).unwrap();
+        let opts = Options {
+            duplicates: Duplicates::Remove,
+            ..Default::default()
+        };
+        let plan = plan_ok(&root, &opts);
+        touch(&root.join("b.txt"), "text");
+        let report = run_ok(
+            &root,
+            &Options {
+                approved: Some(approve(&plan.items)),
+                ..opts
+            },
+        );
+        assert!(report.duplicates.is_empty());
+        assert_eq!(names(&root), vec!["a.txt", "b.txt"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Fingerprints from the preview are reused, but not for changed files.
+    #[test]
+    fn a_file_changed_after_the_preview_is_read_again() {
+        let root = temp_root("changed");
+        touch(&root.join("a.txt"), "text");
+        touch(&root.join("sub/b.txt"), "text");
+        let root = validate(&root).unwrap();
+        let opts = Options {
+            duplicates: Duplicates::Remove,
+            ..Default::default()
+        };
+        let plan = plan_ok(&root, &opts);
+        assert!(plan.prints.quick.contains_key(&root.join("sub/b.txt")));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        touch(&root.join("sub/b.txt"), "TEXT");
+        let opts = Options {
+            approved: Some(approve(&plan.items)),
+            ..opts
+        };
+        let cancel = AtomicBool::new(false);
+        let mut hooks = Hooks {
+            log: &mut |_, _| {},
+            progress: &mut |_| {},
+            cancel: &cancel,
+        };
+        let report = run_with(&root, &opts, 1, plan.prints, &mut TestRemover, &mut hooks);
+        assert!(report.duplicates.is_empty());
+        assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "TEXT");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn filters_by_type_size_and_folder() {
+        let with = |filters: Filters| {
+            let root = temp_root("filters");
+            touch(&root.join("top.nfo"), "already here");
+            touch(&root.join("film/film.MP4"), &"x".repeat(3 << 20));
+            touch(&root.join("film/film.nfo"), "info");
+            touch(&root.join("film/Sample/small.mp4"), "tiny");
+            touch(&root.join("film/readme"), "");
+            let opts = Options {
+                filters: Some(filters),
+                ..Default::default()
+            };
+            let count = scan(&root, &opts).files;
+            let report = run_ok(&root, &opts);
+            assert_eq!(report.pulled(), count);
+            let result = (names(&root), report.filtered);
+            fs::remove_dir_all(&root).unwrap();
+            result
+        };
+        let only = Filters {
+            types: TypeFilter::Only,
+            extensions: ".mp4".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            with(only.clone()),
+            (
+                vec![
+                    "film".into(),
+                    "film.MP4".into(),
+                    "small.mp4".into(),
+                    "top.nfo".into()
+                ],
+                2
+            )
+        );
+        let skip = Filters {
+            types: TypeFilter::Skip,
+            ..only.clone()
+        };
+        assert_eq!(
+            with(skip),
+            (
+                vec![
+                    "film".into(),
+                    "film.nfo".into(),
+                    "readme".into(),
+                    "top.nfo".into()
+                ],
+                2
+            )
+        );
+        let big = Filters {
+            min_mb: 1.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            with(big),
+            (vec!["film".into(), "film.MP4".into(), "top.nfo".into()], 3)
+        );
+        let small = Filters {
+            max_mb: 1.0,
+            ..Default::default()
+        };
+        assert_eq!(with(small).1, 1);
+        let folder = Filters {
+            skip_folders: "extras, sample".into(),
+            ..only
+        };
+        assert_eq!(
+            with(folder),
+            (vec!["film".into(), "film.MP4".into(), "top.nfo".into()], 2)
+        );
+        // "Only these types" with nothing filled in doesn't leave everything behind.
+        let blank = Filters {
+            types: TypeFilter::Only,
+            ..Default::default()
+        };
+        assert_eq!(with(blank).1, 0);
     }
 
     #[test]
@@ -1911,7 +2611,7 @@ mod tests {
             suffix: "_{n}".into(),
             ..Default::default()
         };
-        let report = run_with(&root, &opts);
+        let report = run_ok(&root, &opts);
         assert_eq!(
             names(&root),
             vec![
@@ -1936,7 +2636,7 @@ mod tests {
             sort: Some(default_categories()),
             ..Default::default()
         };
-        let report = run_with(&root, &opts);
+        let report = run_ok(&root, &opts);
         assert_eq!(names(&root), vec!["Images", "Music", "c.xyz"]);
         assert_eq!(names(&root.join("Images")), vec!["a.JPG", "old.png"]);
         assert_eq!(names(&root.join("Music")), vec!["b.mp3"]);
@@ -1953,7 +2653,7 @@ mod tests {
     fn empty_folders_with_no_files_are_removed_and_restored() {
         let root = temp_root("empty");
         fs::create_dir_all(root.join("a/b/c")).unwrap();
-        let report = run_with(&root, &Options::default());
+        let report = run_ok(&root, &Options::default());
         assert!(names(&root).is_empty());
         undo(&report, &mut quiet());
         assert!(root.join("a/b/c").is_dir());
@@ -2002,7 +2702,7 @@ mod tests {
         let root = temp_root("links");
         fs::create_dir_all(root.join("sub")).unwrap();
         std::os::unix::fs::symlink(&outside, root.join("sub/link")).unwrap();
-        let report = run_with(&root, &Options::default());
+        let report = run_ok(&root, &Options::default());
         assert_eq!(report.moves.len(), 0);
         assert!(outside.join("secret.txt").exists());
         assert!(root.join("sub/link").exists());
@@ -2036,7 +2736,7 @@ mod tests {
                 folders: 2
             }
         );
-        let report = run_with(&root, &Options::default());
+        let report = run_ok(&root, &Options::default());
         assert_eq!(report.moves.len(), 1);
         assert_eq!(report.removed_dirs.len(), 2);
         assert_eq!(names(&root), vec!["desktop.ini", "photo.jpg"]);
@@ -2196,7 +2896,7 @@ mod tests {
         for i in 0..10 {
             touch(&root.join(format!("sub/f{i}.txt")), "x");
         }
-        let report = run_with(&root, &Options::default());
+        let report = run_ok(&root, &Options::default());
         let cancel = AtomicBool::new(false);
         let mut on_progress = |p: &Progress| {
             if p.done == 4 {

@@ -3,7 +3,7 @@
 use eframe::egui::ThemePreference;
 use serde::{Deserialize, Serialize};
 
-use crate::suction::{Category, Duplicates, Options, default_categories};
+use crate::suction::{Category, Duplicates, Filters, Options, default_categories};
 
 /// The colors of the window.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +49,13 @@ pub struct Settings {
     pub suffix: String,
     pub sort_enabled: bool,
     pub categories: Vec<Category>,
+    pub filter_enabled: bool,
+    pub filters: Filters,
+    /// Show what a run would do, and wait for the user, before doing it.
+    pub preview: bool,
+    pub profiles: Vec<Profile>,
+    /// Name of the profile picked last; the options may have changed since.
+    pub profile: String,
     /// Look for a new version on GitHub when the app starts (once a day).
     pub check_updates: bool,
     /// Day of the last automatic check, "YYYY-MM-DD".
@@ -76,6 +83,11 @@ impl Default for Settings {
             suffix: String::new(),
             sort_enabled: false,
             categories: default_categories(),
+            filter_enabled: false,
+            filters: Filters::default(),
+            preview: false,
+            profiles: Vec::new(),
+            profile: String::new(),
             check_updates: true,
             last_update_check: String::new(),
             skipped_version: String::new(),
@@ -99,7 +111,110 @@ impl Settings {
             prefix: self.prefix.clone(),
             suffix: self.suffix.clone(),
             sort: self.sort_enabled.then(|| self.categories.clone()),
+            filters: self.filter_enabled.then(|| self.filters.clone()),
+            approved: None,
         }
+    }
+
+    /// The options a profile remembers, as they are set now.
+    pub fn rules(&self) -> Rules {
+        Rules {
+            remove_empty_dirs: self.remove_empty_dirs,
+            use_recycle_bin: self.use_recycle_bin,
+            duplicates: self.duplicates,
+            prefix: self.prefix.clone(),
+            suffix: self.suffix.clone(),
+            sort_enabled: self.sort_enabled,
+            categories: self.categories.clone(),
+            filter_enabled: self.filter_enabled,
+            filters: self.filters.clone(),
+            preview: self.preview,
+        }
+    }
+
+    pub fn use_profile(&mut self, name: &str) {
+        let Some(p) = self.profiles.iter().find(|p| p.name == name) else {
+            return;
+        };
+        let r = p.rules.clone();
+        self.profile = p.name.clone();
+        self.remove_empty_dirs = r.remove_empty_dirs;
+        self.use_recycle_bin = r.use_recycle_bin;
+        self.duplicates = r.duplicates;
+        self.prefix = r.prefix;
+        self.suffix = r.suffix;
+        self.sort_enabled = r.sort_enabled;
+        self.categories = r.categories;
+        self.filter_enabled = r.filter_enabled;
+        self.filters = r.filters;
+        self.preview = r.preview;
+    }
+
+    /// Saves the current options under this name, replacing a profile that
+    /// already has it.
+    pub fn save_profile(&mut self, name: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        let rules = self.rules();
+        match self.find_profile(name) {
+            Some(i) => {
+                self.profiles[i].rules = rules;
+                self.profile = self.profiles[i].name.clone();
+            }
+            None => {
+                self.profiles.push(Profile {
+                    name: name.into(),
+                    rules,
+                });
+                self.profiles.sort_by_key(|p| p.name.to_lowercase());
+                self.profile = name.into();
+            }
+        }
+    }
+
+    pub fn find_profile(&self, name: &str) -> Option<usize> {
+        let name = name.trim().to_lowercase();
+        self.profiles
+            .iter()
+            .position(|p| p.name.to_lowercase() == name)
+    }
+
+    /// The profile picked last, and whether the options were changed since.
+    pub fn current_profile(&self) -> Option<(&str, bool)> {
+        let p = self.profiles.iter().find(|p| p.name == self.profile)?;
+        Some((&p.name, p.rules != self.rules()))
+    }
+}
+
+/// A named set of options, picked from the toolbar.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Profile {
+    pub name: String,
+    pub rules: Rules,
+}
+
+/// The options that decide what happens to files. Things like the theme or the
+/// log are not part of a profile.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Rules {
+    pub remove_empty_dirs: bool,
+    pub use_recycle_bin: bool,
+    pub duplicates: Duplicates,
+    pub prefix: String,
+    pub suffix: String,
+    pub sort_enabled: bool,
+    pub categories: Vec<Category>,
+    pub filter_enabled: bool,
+    pub filters: Filters,
+    pub preview: bool,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Settings::default().rules()
     }
 }
 
@@ -117,6 +232,32 @@ mod tests {
         };
         let back: Settings = serde_json::from_str(&serde_json::to_string(&dark).unwrap()).unwrap();
         assert_eq!(back.theme, Theme::Dark);
+    }
+
+    #[test]
+    fn profiles_are_saved_picked_and_replaced() {
+        let mut s = Settings {
+            sort_enabled: true,
+            prefix: "{n} ".into(),
+            ..Default::default()
+        };
+        s.save_profile(" Photos ");
+        assert_eq!(s.current_profile(), Some(("Photos", false)));
+        s.sort_enabled = false;
+        assert_eq!(s.current_profile(), Some(("Photos", true)));
+        s.save_profile("Downloads");
+        s.use_profile("Photos");
+        assert!(s.sort_enabled && s.current_profile() == Some(("Photos", false)));
+        s.prefix.clear();
+        s.save_profile("photos"); // same name: replaced, not added
+        assert_eq!(s.profiles.len(), 2);
+        assert_eq!(s.current_profile(), Some(("Photos", false)));
+
+        // Kept between runs; options added by a later version get their default.
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.profiles[1].rules, s.rules());
+        let old: Profile = serde_json::from_str(r#"{"name":"x","rules":{"prefix":"a"}}"#).unwrap();
+        assert!(old.rules.use_recycle_bin && !old.rules.preview);
     }
 
     #[test]

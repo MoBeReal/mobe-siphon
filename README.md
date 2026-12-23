@@ -44,13 +44,14 @@ builds open no console window. The colorful icon is built into the .exe
 | Duplicate files | What to do when a file has exactly the same content (compared by BLAKE3 fingerprint, whatever its name; only files of the same size are read, and each file at most once) as a file already in the folder. **Don't check**: the files are moved as usual. **Remove the extra copies**: the copy is removed instead of moved. **Keep all, add _DUPLICATE to their names**: every copy is kept and gets `_DUPLICATE` before its extension, including the one that was already there (`photo.jpg` → `photo_DUPLICATE.jpg`, `photo_DUPLICATE (1).jpg`, …). Identical files that were both already in the folder are marked too. Empty (0-byte) files are never treated as duplicates. (Remove mode never deletes files that were already in the folder.) |
 | Delete using the Recycle Bin | When this is off, duplicates and empty folders are deleted for good. |
 | Sort files into folders by type | After pulling, files go into Images, Music, Movies, Documents and Archives. The folders and file types can be edited. The next time the same folder is pulled, these folders are left alone. |
+| Preview before moving | Shows everything a run would do before anything happens, with a tick box for each item. See below. |
 | Enable Undo | Keeps the history of runs. |
-| Ask before moving more than N files | Shows a "Move 1,240 files from 85 folders into …?" check before big runs. N is 200 by default; change it in the settings window. |
+| Ask before moving more than N files | Shows a "Move 1,240 files from 85 folders into …?" check before big runs. N is 200 by default; change it in the settings window. Not asked when there is a preview. |
 | Check for updates at startup | Once a day, asks GitHub whether a newer release exists and offers to download it. Nothing is installed automatically. You can also check any time with **Help → Check for updates**. |
 | Exit when finished | Closes the app after a run. This is handy with the right-click menu. |
 | Add to Explorer right-click menu | Right-click a folder, or the empty space inside one, and choose "Pull files up with MoBe". On Windows 11 it's under "Show more options". The menu is registered for the .exe's current location, so if you move the .exe, turn this off and on again. |
 
-**Options → Rename, sorting and log settings…**
+**Options → More settings…**
 
 * **Add before / after the name** works on pulled-up files. `{folder}` becomes
   the folder the file came from and `{n}` becomes 001, 002, … For example,
@@ -59,8 +60,32 @@ builds open no console window. The colorful icon is built into the .exe
 * **Log files**: log moved and removed files, and errors, to
   `%LOCALAPPDATA%\MoBeSiphon\logs\YYYY-MM-DD.log`.
 
+**Filters** (under the toolbar)
+
+Tick **Filters** to pull up only some of the files:
+
+* only some file types, or all except some (**Add…** fills in a whole group,
+  such as Images);
+* skip files that are too small or too large;
+* leave subfolders with certain names alone, such as `Sample`.
+
+Files that are left out stay in their folders. Filters are saved in profiles.
+
+**Preview**
+
+With **Preview before moving** on, dropping a folder shows a list of what would
+happen: files to move and their new names, duplicates to remove, files to sort
+and empty folders to remove. Untick anything you don't want, then choose
+**Start**. Unticked files stay where they are, and so do files that turn up
+while the preview is open. With `{n}` in the name, or when names clash, the
+numbers can shift if you untick files.
+
 **Toolbar**
 
+* **Profile** holds saved sets of options, such as "Photos" with sorting on.
+  Choose **Save current options as…** to add one and pick it from the list to
+  use it. A profile covers duplicates, empty folders, the Recycle Bin, filters,
+  renaming, sorting and the preview.
 * **Undo last** undoes the most recent run.
 * **History** lists the runs. **Undo selected** undoes any one of them.
   Each run in the list has a ✖ button that removes it from the history, and
