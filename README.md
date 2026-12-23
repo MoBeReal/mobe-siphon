@@ -38,6 +38,7 @@ builds open no console window. The colorful icon is built into the .exe
 
 | Option | What it does |
 |---|---|
+| Theme | **Light**, **Dark** or **Follow Windows** (the default), which uses the app mode set in Windows. |
 | Keep window on top | Keeps the window above other windows. |
 | Remove empty folders | Subfolders that end up empty are removed. When this is off, they are left in place. |
 | Duplicate files | What to do when a file has exactly the same content (compared by BLAKE3 fingerprint, whatever its name; only files of the same size are read, and each file at most once) as a file already in the folder. **Don't check**: the files are moved as usual. **Remove the extra copies**: the copy is removed instead of moved. **Keep all, add _DUPLICATE to their names**: every copy is kept and gets `_DUPLICATE` before its extension, including the one that was already there (`photo.jpg` → `photo_DUPLICATE.jpg`, `photo_DUPLICATE (1).jpg`, …). Identical files that were both already in the folder are marked too. (Remove mode never deletes files that were already in the folder.) |

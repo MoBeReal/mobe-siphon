@@ -1,12 +1,34 @@
 //! Options chosen in the Options menu. Saved between runs by eframe.
 
+use eframe::egui::ThemePreference;
 use serde::{Deserialize, Serialize};
 
 use crate::suction::{Category, Duplicates, Options, default_categories};
 
+/// The colors of the window.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl From<Theme> for ThemePreference {
+    fn from(theme: Theme) -> Self {
+        match theme {
+            Theme::System => Self::System,
+            Theme::Light => Self::Light,
+            Theme::Dark => Self::Dark,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Light, dark, or whatever Windows is set to.
+    pub theme: Theme,
     pub always_on_top: bool,
     pub remove_empty_dirs: bool,
     pub use_recycle_bin: bool,
@@ -38,6 +60,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            theme: Theme::System,
             always_on_top: true,
             remove_empty_dirs: true,
             use_recycle_bin: true,
@@ -83,6 +106,18 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theme_is_saved_and_defaults_to_system() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.theme, Theme::System);
+        let dark = Settings {
+            theme: Theme::Dark,
+            ..Default::default()
+        };
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&dark).unwrap()).unwrap();
+        assert_eq!(back.theme, Theme::Dark);
+    }
 
     #[test]
     fn old_remove_duplicates_setting_is_carried_over() {

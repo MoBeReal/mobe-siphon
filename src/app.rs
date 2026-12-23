@@ -13,7 +13,7 @@ use eframe::egui::{self, Color32, RichText};
 
 use crate::history::{self, HistoryEntry};
 use crate::logfile::{self, LogFile};
-use crate::settings::Settings;
+use crate::settings::{Settings, Theme};
 use crate::single_instance::{self, Request};
 use crate::suction::{
     self, Duplicates, Hooks, Kind, Options, Progress, Report, Scan, Stage, default_categories,
@@ -121,6 +121,8 @@ impl App {
             .and_then(|s| eframe::get_value::<Settings>(s, eframe::APP_KEY))
             .unwrap_or_default()
             .upgrade();
+        cc.egui_ctx.set_theme(settings.theme);
+        set_readable_colors(&cc.egui_ctx);
         let (tx, rx) = channel();
 
         #[cfg(windows)]
@@ -555,6 +557,18 @@ impl App {
             let config = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
             egui::containers::menu::MenuButton::new("Options").config(config).ui(ui, |ui| {
                 let s = &mut self.settings;
+                ui.horizontal(|ui| {
+                    ui.label("Theme:");
+                    let before = s.theme;
+                    ui.selectable_value(&mut s.theme, Theme::Light, "Light");
+                    ui.selectable_value(&mut s.theme, Theme::Dark, "Dark");
+                    ui.selectable_value(&mut s.theme, Theme::System, "Follow Windows")
+                        .on_hover_text("Uses the app mode from Windows Settings → Personalization → Colors.");
+                    if s.theme != before {
+                        ctx.set_theme(s.theme);
+                    }
+                });
+                ui.separator();
                 if ui.checkbox(&mut s.always_on_top, "Keep window on top").changed() {
                     self.apply_window_level(&ctx);
                 }
@@ -823,10 +837,7 @@ impl App {
         } else if response.hovered() {
             (v.widgets.hovered.fg_stroke.color, v.faint_bg_color)
         } else {
-            (
-                v.widgets.noninteractive.fg_stroke.color.gamma_multiply(0.5),
-                Color32::TRANSPARENT,
-            )
+            (v.weak_text_color(), Color32::TRANSPARENT)
         };
         let weak = v.weak_text_color();
         let painter = ui.painter();
@@ -1263,6 +1274,20 @@ fn plain_notes(md: &str) -> String {
         }
     });
     lines.collect::<Vec<_>>().join("\n")
+}
+
+/// egui's own secondary and warning colors are too faint for the log,
+/// especially on a light background.
+fn set_readable_colors(ctx: &egui::Context) {
+    ctx.style_mut_of(egui::Theme::Light, |style| {
+        style.visuals.weak_text_color = Some(Color32::from_gray(95));
+        style.visuals.warn_fg_color = Color32::from_rgb(165, 80, 0);
+        style.visuals.error_fg_color = Color32::from_rgb(200, 0, 0);
+    });
+    ctx.style_mut_of(egui::Theme::Dark, |style| {
+        style.visuals.weak_text_color = Some(Color32::from_gray(150));
+        style.visuals.error_fg_color = Color32::from_rgb(255, 100, 100);
+    });
 }
 
 /// What IMG_1.jpg from the Vacation folder would be called.
