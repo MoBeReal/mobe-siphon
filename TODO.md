@@ -11,8 +11,3 @@ Ideas for later versions, most useful first.
 - **Watched folders.** Pull files up automatically when new subfolders appear.
   Only after the preview and filters, and it must wait until files are fully
   written.
-- **Faster duplicate check with very many same-size files.** Each file is
-  compared with a list of all others of its size, which gets slow with tens of
-  thousands of them. Look the fingerprint up directly instead.
-- **Empty files in the duplicate check.** All empty (0-byte) files count as
-  duplicates of each other. Leave them alone instead?

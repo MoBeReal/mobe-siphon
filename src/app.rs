@@ -575,7 +575,7 @@ impl App {
                 let s = &mut self.settings;
                 ui.checkbox(&mut s.remove_empty_dirs, "Remove empty folders");
                 ui.label("Duplicate files (same content as a file already there):")
-                    .on_hover_text("Contents are compared by their BLAKE3 fingerprint, whatever the file names.");
+                    .on_hover_text("Contents are compared by their BLAKE3 fingerprint, whatever the file names. Empty files are never duplicates.");
                 ui.indent("duplicates", |ui| {
                     ui.radio_value(&mut s.duplicates, Duplicates::Keep, "Don't check");
                     ui.radio_value(&mut s.duplicates, Duplicates::Remove, "Remove the extra copies");

@@ -428,7 +428,7 @@ pub fn run(
             root: root.to_path_buf(),
             ..Default::default()
         },
-        sizes: HashMap::new(),
+        known: HashMap::new(),
         prints: Fingerprints::default(),
         counter: 0,
     };
@@ -445,8 +445,8 @@ struct Run<'a, 'h> {
     files: usize,
     progress: Progress,
     report: Report,
-    /// Files in the folder by size, to look for duplicates.
-    sizes: HashMap<u64, Vec<PathBuf>>,
+    /// Files in the folder that new ones are compared with, by size.
+    known: HashMap<u64, SameSize>,
     /// Content fingerprints, so each file is read at most once per run.
     prints: Fingerprints,
     counter: u32,
@@ -510,16 +510,20 @@ impl Run<'_, '_> {
                     self.finish_file();
                     continue;
                 };
-                let mut path = e.path.clone();
+                if m.len() == 0 {
+                    self.finish_file(); // empty files are never duplicates
+                    continue;
+                }
                 // Mark mode also tags copies that were both already in the folder.
                 // (Remove mode never deletes files that were already there.)
                 if self.opts.duplicates == Duplicates::Mark
-                    && let Some(original) = self.find_duplicate(&path, m.len())
+                    && let Some(original) = self.find_duplicate(&e.path, m.len())
                 {
                     self.mark_existing(&original, m.len());
-                    path = self.mark_existing(&path, m.len()).unwrap_or(path);
+                    self.mark_existing(&e.path, m.len());
+                } else {
+                    self.remember(e.path.clone(), m.len());
                 }
-                self.sizes.entry(m.len()).or_default().push(path);
                 self.finish_file();
             }
         }
@@ -636,7 +640,12 @@ impl Run<'_, '_> {
     }
 
     fn pull_file(&mut self, source: &Path) {
-        let size = fs::symlink_metadata(source).map(|m| m.len()).ok();
+        // Empty files are all "the same", but not copies of each other: they are
+        // left out of the duplicate check.
+        let size = fs::symlink_metadata(source)
+            .map(|m| m.len())
+            .ok()
+            .filter(|size| *size > 0);
         let mode = self.opts.duplicates;
 
         let original = match size {
@@ -695,11 +704,10 @@ impl Run<'_, '_> {
         if self.move_file(source, &target) {
             if original.is_some() {
                 self.report.marked += 1;
-            }
-            if mode != Duplicates::Keep
+            } else if mode != Duplicates::Keep
                 && let Some(size) = size
             {
-                self.sizes.entry(size).or_default().push(target);
+                self.remember(target, size);
             }
         }
     }
@@ -717,10 +725,14 @@ impl Run<'_, '_> {
         }
         self.report.renamed += 1;
         self.report.marked += 1;
-        if let Some(list) = self.sizes.get_mut(&size)
-            && let Some(entry) = list.iter_mut().find(|p| p.as_path() == path)
+        if let Some(quick) = self.prints.quick.get(&target)
+            && let Some(group) = self
+                .known
+                .get_mut(&size)
+                .and_then(|k| k.by_quick.get_mut(quick))
+            && let Some(entry) = group.iter_mut().find(|p| p.as_path() == path)
         {
-            *entry = target.clone();
+            entry.clone_from(&target);
         }
         Some(target)
     }
@@ -731,20 +743,27 @@ impl Run<'_, '_> {
     /// [`Fingerprints`]): a quick one of the start and end of the file first,
     /// and the full one only when the quick ones match.
     fn find_duplicate(&mut self, source: &Path, size: u64) -> Option<PathBuf> {
-        let candidates = self.sizes.get(&size)?.clone();
-        if candidates.is_empty() {
-            return None;
-        }
-        // Canceled reads end with an error too, but that is not worth reporting.
-        let quick = match self.with_reader(|prints, on_read| prints.quick(source, size, on_read)) {
-            Ok(q) => q,
-            Err(e) => {
-                if !self.canceled() {
-                    self.error(format!("could not read {}: {e}", display(source)));
+        self.known.get(&size)?;
+        let quick = self.quick_print(source, size)?;
+
+        // Sort the files that were alone with their size until now by fingerprint.
+        let unread = std::mem::take(&mut self.known.get_mut(&size)?.unread);
+        for path in unread {
+            let Some(print) = self.quick_print(&path, size) else {
+                if self.canceled() {
+                    return None;
                 }
-                return None;
-            }
-        };
+                continue; // unreadable (already in the log): nothing to compare with
+            };
+            self.known
+                .get_mut(&size)?
+                .by_quick
+                .entry(print)
+                .or_default()
+                .push(path);
+        }
+
+        let candidates = self.known.get(&size)?.by_quick.get(&quick)?.clone();
         for candidate in candidates {
             let same = self.with_reader(|prints, on_read| {
                 prints.same(source, &candidate, size, quick, on_read)
@@ -761,6 +780,27 @@ impl Run<'_, '_> {
             }
         }
         None
+    }
+
+    /// The file's quick fingerprint, or None if it can't be read (which is
+    /// logged) or Cancel was pressed.
+    fn quick_print(&mut self, path: &Path, size: u64) -> Option<blake3::Hash> {
+        match self.with_reader(|prints, on_read| prints.quick(path, size, on_read)) {
+            Ok(print) => Some(print),
+            Err(e) => {
+                // Canceled reads end with an error too, but that is not worth reporting.
+                if !self.canceled() {
+                    self.error(format!("could not read {}: {e}", display(path)));
+                }
+                None
+            }
+        }
+    }
+
+    /// Adds a file to the ones that later files are compared with. Copies of a
+    /// remembered file don't need to be added.
+    fn remember(&mut self, path: PathBuf, size: u64) {
+        self.known.entry(size).or_default().unread.push(path);
     }
 
     /// Gives the fingerprints a callback that shows how much of a file has been
@@ -918,6 +958,14 @@ fn sorted_entries(dir: &Path) -> std::io::Result<Vec<Entry>> {
             .map(|n| n.to_string_lossy().to_lowercase())
     });
     Ok(out)
+}
+
+/// The remembered files of one size. They are only read once a second file of
+/// that size turns up, and then found directly by their quick fingerprint.
+#[derive(Default)]
+struct SameSize {
+    unread: Vec<PathBuf>,
+    by_quick: HashMap<blake3::Hash, Vec<PathBuf>>,
 }
 
 /// BLAKE3 fingerprints of file contents, remembered per path so that each
@@ -1789,6 +1837,61 @@ mod tests {
     }
 
     #[test]
+    fn empty_files_are_not_duplicates() {
+        for mode in [Duplicates::Remove, Duplicates::Mark] {
+            let root = temp_root("empty_files");
+            touch(&root.join("a.txt"), "");
+            touch(&root.join("b.txt"), "");
+            touch(&root.join("sub/c.txt"), "");
+            touch(&root.join("sub/a.txt"), "");
+            let report = run_with(
+                &root,
+                &Options {
+                    duplicates: mode,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                (report.duplicates.len(), report.marked, report.pulled()),
+                (0, 0, 2)
+            );
+            assert_eq!(names(&root), vec!["a (1).txt", "a.txt", "b.txt", "c.txt"]);
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// Big files that only differ in the middle share their quick fingerprint.
+    #[test]
+    fn finds_the_right_copy_among_look_alikes() {
+        let root = temp_root("look_alikes");
+        let file = |middle: &str| format!("{}{middle}{}", "x".repeat(200_000), "x".repeat(200_000));
+        touch(&root.join("one.bin"), &file("1"));
+        touch(&root.join("two.bin"), &file("2"));
+        touch(&root.join("sub/copy of two.bin"), &file("2"));
+        touch(&root.join("sub/other copy of two.bin"), &file("2"));
+        touch(&root.join("sub/three.bin"), &file("3"));
+        let report = run_with(
+            &root,
+            &Options {
+                duplicates: Duplicates::Mark,
+                ..Default::default()
+            },
+        );
+        assert_eq!(report.marked, 3);
+        assert_eq!(
+            names(&root),
+            vec![
+                "copy of two_DUPLICATE.bin",
+                "one.bin",
+                "other copy of two_DUPLICATE.bin",
+                "three.bin",
+                "two_DUPLICATE.bin",
+            ]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn duplicate_tag_is_added_once() {
         assert_eq!(with_tag("a.jpg"), "a_DUPLICATE.jpg");
         assert_eq!(with_tag("README"), "README_DUPLICATE");
@@ -2145,6 +2248,45 @@ mod tests {
 mod bench {
     use super::*;
     use std::time::Instant;
+
+    /// Many different small files that all have the same size.
+    #[test]
+    #[ignore]
+    fn bench_same_size() {
+        let root = std::env::temp_dir().join("mobe_bench_small");
+        let _ = fs::remove_dir_all(&root);
+        for i in 0..20_000 {
+            let p = root.join(format!("d{:03}/f{i}.txt", i % 200));
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, format!("{:08}", i / 2)).unwrap(); // every file has one copy
+        }
+        let root = validate(&root).unwrap();
+        let cancel = AtomicBool::new(false);
+        let opts = Options {
+            duplicates: Duplicates::Mark,
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let report = run(
+            &root,
+            &opts,
+            20_000,
+            &mut DeletePermanently,
+            &mut Hooks {
+                log: &mut |_, _| {},
+                progress: &mut |_| {},
+                cancel: &cancel,
+            },
+        );
+        println!(
+            "BENCH same size: {:.2?}, {} pulled, {} marked, {} errors",
+            start.elapsed(),
+            report.pulled(),
+            report.marked,
+            report.errors
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     /// `cargo test --release bench -- --ignored --nocapture`
     #[test]
