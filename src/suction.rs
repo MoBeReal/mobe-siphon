@@ -20,6 +20,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::journal::{Journal, Step};
+
 /// What a log line is about, so the log file can keep only some kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -269,14 +271,14 @@ impl Remover for DeletePermanently {
 }
 
 /// One file that was moved: `from` is where it used to be, `to` where it is now.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Move {
     pub from: PathBuf,
     pub to: PathBuf,
 }
 
 /// A duplicate file that was removed instead of being moved.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Duplicate {
     pub path: PathBuf,
     pub recycled: bool,
@@ -309,12 +311,35 @@ pub struct Report {
     pub canceled: bool,
     /// What was left after an undo that didn't fully work.
     pub partial: bool,
+    /// The app or the PC stopped in the middle of the run. The last steps in
+    /// this report may not have happened.
+    pub interrupted: bool,
+    /// An undo of this run was started. When this is found in the saved
+    /// history, that undo was cut short, and part of it may be put back already.
+    pub undoing: bool,
 }
 
 impl Report {
     /// Files pulled up out of subfolders.
     pub fn pulled(&self) -> usize {
         self.moves.len().saturating_sub(self.sorted + self.renamed)
+    }
+
+    /// Works out `sorted`, `renamed` and `marked` from the moves.
+    pub fn count_moves(&mut self) {
+        let tagged = |p: &Path| p.file_name().is_some_and(|n| has_tag(&n.to_string_lossy()));
+        (self.sorted, self.renamed, self.marked) = (0, 0, 0);
+        for m in &self.moves {
+            let was_here = m.from.parent() == Some(&self.root);
+            if m.to.parent() != Some(&self.root) {
+                self.sorted += 1;
+            } else if was_here {
+                self.renamed += 1;
+            }
+            if tagged(&m.to) && !tagged(&m.from) {
+                self.marked += 1;
+            }
+        }
     }
 
     pub fn changed_anything(&self) -> bool {
@@ -346,26 +371,104 @@ pub fn validate(folder: &Path) -> Result<PathBuf, String> {
     Ok(abs)
 }
 
-/// Folders where pulling everything up would wreck the system or the user profile.
+/// Folders where pulling everything up would wreck the system, programs or the
+/// user profile.
 fn is_protected(abs: &Path) -> bool {
+    let folders = |vars: &[&str]| -> Vec<PathBuf> {
+        vars.iter()
+            .filter_map(std::env::var_os)
+            .filter_map(|v| fs::canonicalize(PathBuf::from(v)).ok())
+            .collect()
+    };
+    let homes = folders(&["USERPROFILE", "HOME"]);
+    let mut system = folders(&[
+        "SystemRoot",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "ProgramData",
+        "APPDATA",
+        "LOCALAPPDATA",
+    ]);
+    if cfg!(windows) {
+        system.extend(homes.iter().map(|h| h.join("AppData")));
+    }
+    let temp = fs::canonicalize(std::env::temp_dir()).ok();
+    protects(abs, &homes, &system, temp.as_deref())
+}
+
+/// `homes` are protected themselves (not the folders in them), `system` folders
+/// with everything in them, and so is any folder that contains one of these.
+/// Folders inside `temp` are fine, although it is in AppData.
+fn protects(abs: &Path, homes: &[PathBuf], system: &[PathBuf], temp: Option<&Path>) -> bool {
     // A drive root (C:\) or filesystem root (/) has no parent.
     if abs.parent().is_none() {
         return true;
     }
-    let vars = [
-        "USERPROFILE",
-        "HOME",
-        "SystemRoot",
-        "ProgramFiles",
-        "ProgramFiles(x86)",
-        "ProgramData",
-        "APPDATA",
-        "LOCALAPPDATA",
-    ];
-    vars.iter()
-        .filter_map(std::env::var_os)
-        .filter_map(|v| fs::canonicalize(PathBuf::from(v)).ok())
-        .any(|p| same_path(&simplify(p), abs))
+    let abs = path_key(abs);
+    let in_temp = temp.map(path_key).is_some_and(|t| {
+        abs != t && abs.starts_with(&t) && system.iter().any(|s| t.starts_with(path_key(s)))
+    });
+    let contains = |list: &[PathBuf]| list.iter().any(|p| path_key(p).starts_with(&abs));
+    contains(homes)
+        || contains(system)
+        || !in_temp && system.iter().any(|s| abs.starts_with(path_key(s)))
+}
+
+/// For comparing paths: Windows treats Photo.jpg and photo.jpg as the same name.
+fn path_key(p: &Path) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(display(p).to_lowercase())
+    } else {
+        p.to_path_buf()
+    }
+}
+
+/// A folder whose files belong where they are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Special {
+    Program(PathBuf),
+    Project(PathBuf),
+}
+
+impl Special {
+    /// What the folder with these entries looks like, if anything special.
+    fn look(dir: &Path, entries: &[Entry]) -> Option<Self> {
+        let (mut exe, mut dll) = (false, false);
+        for e in entries {
+            let name = lower_name(&e.path);
+            let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+            if matches!(
+                name.as_str(),
+                ".git"
+                    | ".hg"
+                    | ".svn"
+                    | "node_modules"
+                    | "cargo.toml"
+                    | "package.json"
+                    | "pyproject.toml"
+                    | "go.mod"
+                    | "pom.xml"
+            ) || (!e.is_dir && matches!(ext, "sln" | "csproj" | "vcxproj"))
+            {
+                return Some(Self::Project(dir.to_path_buf()));
+            }
+            exe |= !e.is_dir && ext == "exe";
+            dll |= !e.is_dir && ext == "dll";
+        }
+        (exe && dll).then(|| Self::Program(dir.to_path_buf()))
+    }
+
+    pub fn warning(&self) -> String {
+        let (what, dir) = match self {
+            Self::Program(dir) => ("a program", dir),
+            Self::Project(dir) => ("a code project", dir),
+        };
+        format!(
+            "This looks like {what}: {}. Moving its files will probably break it.",
+            display(dir)
+        )
+    }
 }
 
 /// What a job is doing right now.
@@ -430,11 +533,13 @@ pub struct Hooks<'a> {
 }
 
 /// How much a run will have to do.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Scan {
     /// Files in the subfolders (not counting junk files).
     pub files: usize,
     pub folders: usize,
+    /// The first folder found that looks like a program or a code project.
+    pub special: Option<Special>,
 }
 
 /// Counts the files and subfolders a run would pull from, using the same rules.
@@ -456,6 +561,9 @@ pub fn scan(root: &Path, opts: &Options, hooks: &mut Hooks) -> Scan {
         let Ok(entries) = sorted_entries(dir) else {
             return;
         };
+        if scan.special.is_none() {
+            scan.special = Special::look(dir, &entries);
+        }
         for e in entries {
             if hooks.cancel.load(Ordering::Relaxed) {
                 return;
@@ -477,6 +585,7 @@ pub fn scan(root: &Path, opts: &Options, hooks: &mut Hooks) -> Scan {
     (hooks.progress)(&progress);
     let skip = sorting_folder_names(opts);
     if let Ok(entries) = sorted_entries(root) {
+        scan.special = Special::look(root, &entries);
         for e in entries
             .iter()
             .filter(|e| e.is_dir && !skip.contains(&lower_name(&e.path)))
@@ -512,21 +621,31 @@ pub fn run(
     remover: &mut dyn Remover,
     hooks: &mut Hooks,
 ) -> Report {
-    run_with(root, opts, files, Fingerprints::default(), remover, hooks)
+    run_with(
+        root,
+        opts,
+        files,
+        Fingerprints::default(),
+        None,
+        remover,
+        hooks,
+    )
 }
 
 /// Runs suction on `root` (already validated). `files` is the count from
 /// [`scan`], for the progress bar; `prints` are the fingerprints a preview
-/// already collected.
+/// already collected. Each step is noted in `journal` before it is done.
 pub fn run_with(
     root: &Path,
     opts: &Options,
     files: usize,
     prints: Fingerprints,
+    journal: Option<&mut Journal>,
     remover: &mut dyn Remover,
     hooks: &mut Hooks,
 ) -> Report {
     let mut r = Run::new(root, opts, files, prints, remover, hooks);
+    r.journal = journal;
     r.go();
     r.report
 }
@@ -646,23 +765,14 @@ struct Pretend {
 }
 
 impl Pretend {
-    /// Windows treats Photo.jpg and photo.jpg as the same name.
-    fn key(p: &Path) -> PathBuf {
-        if cfg!(windows) {
-            PathBuf::from(p.to_string_lossy().to_lowercase())
-        } else {
-            p.to_path_buf()
-        }
-    }
-
     fn remove(&mut self, p: &Path) {
-        let key = Self::key(p);
+        let key = path_key(p);
         self.added.remove(&key);
         self.gone.insert(key);
     }
 
     fn add(&mut self, p: &Path) {
-        let key = Self::key(p);
+        let key = path_key(p);
         self.gone.remove(&key);
         self.added.insert(key, p.to_path_buf());
     }
@@ -693,6 +803,7 @@ impl<'a, 'h> Run<'a, 'h> {
             prints,
             counter: 0,
             pretend: None,
+            journal: None,
             ours: HashSet::new(),
         }
     }
@@ -700,7 +811,7 @@ impl<'a, 'h> Run<'a, 'h> {
     /// Is there something at this path (in a preview: would there be)?
     fn exists(&self, path: &Path) -> bool {
         if let Some(p) = &self.pretend {
-            let key = Pretend::key(path);
+            let key = path_key(path);
             if p.added.contains_key(&key) {
                 return true;
             }
@@ -743,7 +854,7 @@ impl<'a, 'h> Run<'a, 'h> {
             .map(|e| e.path)
             .collect();
         if let Some(p) = &self.pretend {
-            files.retain(|f| !p.gone.contains(&Pretend::key(f)));
+            files.retain(|f| !p.gone.contains(&path_key(f)));
             files.extend(
                 p.added
                     .values()
@@ -778,6 +889,9 @@ struct Run<'a, 'h> {
     counter: u32,
     /// Set for a preview: nothing on the disk is changed.
     pretend: Option<Pretend>,
+    /// Where each step is written down before it is done, so that Undo still
+    /// works after a crash.
+    journal: Option<&'a mut Journal>,
     /// Where the files are that this run moved.
     ours: HashSet<PathBuf>,
 }
@@ -789,6 +903,18 @@ impl Run<'_, '_> {
     fn error(&mut self, s: String) {
         self.report.errors += 1;
         (self.hooks.log)(Kind::Error, format!("ERROR: {s}"))
+    }
+
+    fn note(&mut self, step: &Step) {
+        if let Some(journal) = &mut self.journal
+            && let Err(e) = journal.note(step)
+        {
+            self.journal = None;
+            self.error(format!(
+                "could not save the undo record during the run: {e}. \
+                 Undo will work once the run is finished, but not if it is interrupted."
+            ));
+        }
     }
 
     fn start_stage(&mut self, stage: Stage, total: usize) {
@@ -960,7 +1086,10 @@ impl Run<'_, '_> {
             return;
         }
         match self.only_junk(dir) {
-            Ok(true) => match self.remover.remove(dir) {
+            Ok(true) => match {
+                self.note(&Step::RemoveFolder(dir.to_path_buf()));
+                self.remover.remove(dir)
+            } {
                 Ok(()) => {
                     let how = if self.remover.recoverable() {
                         "sent to the Recycle Bin"
@@ -976,10 +1105,13 @@ impl Run<'_, '_> {
                     }
                     self.report.removed_dirs.push(dir.to_path_buf());
                 }
-                Err(e) => self.error(format!(
-                    "could not remove empty folder {}: {e}",
-                    display(dir)
-                )),
+                Err(e) => {
+                    self.note(&Step::Failed);
+                    self.error(format!(
+                        "could not remove empty folder {}: {e}",
+                        display(dir)
+                    ))
+                }
             },
             Ok(false) => {}
             Err(e) => self.error(format!("cannot read {}: {e}", display(dir))),
@@ -1015,9 +1147,15 @@ impl Run<'_, '_> {
             && mode == Duplicates::Remove
             && may_remove
         {
+            let recycled = self.remover.recoverable();
+            let duplicate = Duplicate {
+                path: source.to_path_buf(),
+                recycled,
+                same_as: original.clone(),
+            };
+            self.note(&Step::RemoveDuplicate(duplicate.clone()));
             match self.remover.remove(source) {
                 Ok(()) => {
-                    let recycled = self.remover.recoverable();
                     let how = if recycled {
                         "sent to the Recycle Bin"
                     } else {
@@ -1034,16 +1172,15 @@ impl Run<'_, '_> {
                     if let Some(p) = &mut self.pretend {
                         p.remove(source);
                     }
-                    self.report.duplicates.push(Duplicate {
-                        path: source.to_path_buf(),
-                        recycled,
-                        same_as: original.clone(),
-                    });
+                    self.report.duplicates.push(duplicate);
                 }
-                Err(e) => self.error(format!(
-                    "could not remove duplicate {}: {e}",
-                    display(source)
-                )),
+                Err(e) => {
+                    self.note(&Step::Failed);
+                    self.error(format!(
+                        "could not remove duplicate {}: {e}",
+                        display(source)
+                    ))
+                }
             }
             return;
         }
@@ -1213,6 +1350,11 @@ impl Run<'_, '_> {
             self.error(format!("{} already exists, skipped.", display(target)));
             return false;
         }
+        let step = Move {
+            from: source.to_path_buf(),
+            to: target.to_path_buf(),
+        };
+        self.note(&Step::Move(step.clone()));
         let result = match &mut self.pretend {
             Some(p) => {
                 p.remove(source);
@@ -1230,13 +1372,11 @@ impl Run<'_, '_> {
                     Kind::Moved,
                     format!("{verb}: {}  ->  {}", display(source), display(target)),
                 );
-                self.report.moves.push(Move {
-                    from: source.to_path_buf(),
-                    to: target.to_path_buf(),
-                });
+                self.report.moves.push(step);
                 true
             }
             Err(e) => {
+                self.note(&Step::Failed);
                 self.error(format!("could not move {}: {e}", display(source)));
                 false
             }
@@ -1280,9 +1420,11 @@ impl Run<'_, '_> {
                     ));
                     continue;
                 }
+                self.note(&Step::CreateFolder(dest.clone()));
                 if self.pretend.is_none()
                     && let Err(err) = fs::create_dir(&dest)
                 {
+                    self.note(&Step::Failed);
                     self.error(format!("could not create {}: {err}", display(&dest)));
                     continue;
                 }
@@ -1581,9 +1723,60 @@ pub struct Undone {
     pub left: Report,
 }
 
+/// What is still to be undone of a run or an undo that was cut short. It is not
+/// known exactly how far that got, so this looks at where the files are now.
+fn still_to_undo(report: &Report) -> Report {
+    // A file can move more than once (up, then into Images): follow each one.
+    let mut files: Vec<Vec<usize>> = Vec::new();
+    let mut at: HashMap<&Path, usize> = HashMap::new();
+    for (i, m) in report.moves.iter().enumerate() {
+        let file = at.remove(m.from.as_path()).unwrap_or(files.len());
+        if file == files.len() {
+            files.push(Vec::new());
+        }
+        files[file].push(i);
+        at.insert(&m.to, file);
+    }
+
+    // Newest first: a later file may have got the name an earlier one had, and
+    // must not be mistaken for it.
+    let mut taken: HashSet<PathBuf> = HashSet::new();
+    let mut undone = vec![false; report.moves.len()];
+    for steps in files.iter().rev() {
+        let is_at = |p: &Path| !taken.contains(&path_key(p)) && p.symlink_metadata().is_ok();
+        let first = &report.moves[steps[0]].from;
+        let (place, done) = if is_at(first) {
+            (first, 0)
+        } else if let Some(n) = steps.iter().rposition(|&i| is_at(&report.moves[i].to)) {
+            (&report.moves[steps[n]].to, n + 1)
+        } else {
+            continue; // it is nowhere to be found; undo will say so
+        };
+        taken.insert(path_key(place));
+        for &i in &steps[done..] {
+            undone[i] = true;
+        }
+    }
+
+    let mut left = report.clone();
+    let mut undone = undone.into_iter();
+    left.moves.retain(|_| !undone.next().unwrap_or(false));
+    left.duplicates
+        .retain(|d| d.path.symlink_metadata().is_err());
+    left.removed_dirs.retain(|d| !d.is_dir());
+    left
+}
+
 /// Puts everything back: files moved, sorted or removed as duplicates, and
 /// removed folders. When canceled, what wasn't reached yet is in `left`.
 pub fn undo(report: &Report, hooks: &mut Hooks) -> Undone {
+    let settled;
+    let report = if report.interrupted || report.undoing {
+        settled = still_to_undo(report);
+        &settled
+    } else {
+        report
+    };
     let log: &mut Log = &mut *hooks.log;
     let show = &mut *hooks.progress;
     let canceled = || hooks.cancel.load(Ordering::Relaxed);
@@ -2503,7 +2696,15 @@ mod tests {
             progress: &mut |_| {},
             cancel: &cancel,
         };
-        let report = run_with(&root, &opts, 1, plan.prints, &mut TestRemover, &mut hooks);
+        let report = run_with(
+            &root,
+            &opts,
+            1,
+            plan.prints,
+            None,
+            &mut TestRemover,
+            &mut hooks,
+        );
         assert!(report.duplicates.is_empty());
         assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "TEXT");
         fs::remove_dir_all(&root).unwrap();
@@ -2732,6 +2933,7 @@ mod tests {
         assert_eq!(
             scan(&root, &Options::default()),
             Scan {
+                special: None,
                 files: 1,
                 folders: 2
             }
@@ -2753,6 +2955,7 @@ mod tests {
         assert_eq!(
             scan(&root, &Options::default()),
             Scan {
+                special: None,
                 files: 3,
                 folders: 3
             }
@@ -2764,6 +2967,7 @@ mod tests {
         assert_eq!(
             scan(&root, &sorting),
             Scan {
+                special: None,
                 files: 2,
                 folders: 2
             }
@@ -2941,6 +3145,177 @@ mod tests {
         assert_eq!(split_name("a.tar.gz"), ("a.tar", ".gz"));
         assert_eq!(split_name(".env"), (".env", ""));
         assert_eq!(clean_name(" a<b>:c? "), "abc");
+    }
+
+    /// Files that get marked, renamed, moved twice and take over each other's names.
+    fn tricky_tree(name: &str) -> PathBuf {
+        let root = temp_root(name);
+        touch(&root.join("photo.jpg"), "same");
+        touch(&root.join("notes.txt"), "here");
+        touch(&root.join("a/photo.jpg"), "same");
+        touch(&root.join("a/deep/notes.txt"), "deep");
+        touch(&root.join("b/photo.jpg"), "other");
+        touch(&root.join("b/x"), "same");
+        touch(&root.join("c/photo.jpg"), "third");
+        fs::create_dir_all(root.join("empty/inside")).unwrap();
+        validate(&root).unwrap()
+    }
+
+    /// Does the job, but stops dead (like a crash) at the `stop`th log line.
+    /// Returns None if it did.
+    fn crash_at<T>(stop: usize, job: impl FnOnce(&mut Hooks) -> T) -> Option<T> {
+        let cancel = AtomicBool::new(false);
+        let mut lines = 0;
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            job(&mut Hooks {
+                log: &mut |_, _| {
+                    lines += 1;
+                    if lines == stop {
+                        // Like panic!, but without a message in the test output.
+                        std::panic::resume_unwind(Box::new("crash"));
+                    }
+                },
+                progress: &mut |_| {},
+                cancel: &cancel,
+            })
+        }))
+        .ok()
+    }
+
+    /// Stops a run after every one of its steps, and checks that what was written
+    /// down is enough to put everything back.
+    #[test]
+    fn a_crash_in_the_middle_of_a_run_can_be_undone() {
+        let opts = Options {
+            duplicates: Duplicates::Mark,
+            sort: Some(default_categories()),
+            ..Default::default()
+        };
+        let mut all_steps = Vec::new();
+        // The first round isn't stopped, to learn all the steps.
+        for stop in 0.. {
+            let root = tricky_tree("crash_run");
+            let records = temp_root("crash_run_records");
+            let before = tree(&root);
+            let mut journal = Journal::start(&records, &root).unwrap();
+            let done = crash_at(stop, |hooks| {
+                let j = Some(&mut journal);
+                let prints = Fingerprints::default();
+                run_with(&root, &opts, 0, prints, j, &mut TestRemover, hooks)
+            });
+            let file = journal.path().to_path_buf();
+            drop(journal);
+            let mut text = fs::read_to_string(&file).unwrap();
+            let written = text.lines().count();
+            if let Some(report) = &done {
+                let left = crate::journal::left_behind(&records);
+                let entry = left[0].1.as_ref().unwrap();
+                assert_eq!(entry.report.moves, report.moves);
+                let counts = |r: &Report| (r.pulled(), r.sorted, r.renamed, r.marked);
+                assert_eq!(counts(&entry.report), counts(report));
+                if stop > 0 {
+                    assert!(stop > 10, "only {stop} steps");
+                    break;
+                }
+                all_steps = text.lines().map(str::to_string).collect();
+            }
+
+            // Also when the next step was written down but not done yet.
+            if stop % 2 == 1
+                && let Some(next) = all_steps.get(written)
+            {
+                text += next;
+                fs::write(&file, text).unwrap();
+            }
+            if let Some(entry) = &crate::journal::left_behind(&records)[0].1 {
+                let mut lines = Vec::new();
+                let undone = undo(&entry.report, &mut |_, l| lines.push(l));
+                assert_eq!(undone.errors, 0, "stopped at {stop}: {lines:#?}");
+                assert!(!undone.left.changed_anything());
+            }
+            assert_eq!(tree(&root), before, "stopped at {stop}");
+        }
+        let _ = fs::remove_dir_all(temp_root("crash_run"));
+        let _ = fs::remove_dir_all(temp_root("crash_run_records"));
+    }
+
+    #[test]
+    fn a_crash_in_the_middle_of_an_undo_can_be_continued() {
+        let opts = Options {
+            duplicates: Duplicates::Mark,
+            sort: Some(default_categories()),
+            ..Default::default()
+        };
+        for stop in 1.. {
+            let root = tricky_tree("crash_undo");
+            let before = tree(&root);
+            let mut report = run_ok(&root, &opts);
+            report.undoing = true; // as in the saved history
+            let finished = crash_at(stop, |hooks| super::undo(&report, hooks)).is_some();
+            let mut lines = Vec::new();
+            let undone = undo(&report, &mut |_, l| lines.push(l));
+            assert_eq!(undone.errors, 0, "stopped at {stop}: {lines:#?}");
+            assert!(!undone.left.changed_anything());
+            assert_eq!(tree(&root), before, "stopped at {stop}");
+            if finished {
+                assert!(stop > 8, "only {stop} steps");
+                break;
+            }
+        }
+        let _ = fs::remove_dir_all(temp_root("crash_undo"));
+    }
+
+    #[test]
+    fn protects_system_folders_and_everything_in_them() {
+        let base = if cfg!(windows) { "C:\\" } else { "/" };
+        let p = |s: &str| Path::new(base).join(s);
+        let homes = [p("Users/me")];
+        let system = [p("Windows"), p("Program Files"), p("Users/me/AppData")];
+        let temp = p("Users/me/AppData/Local/Temp");
+        let refused = |s: &str| protects(&p(s), &homes, &system, Some(&temp));
+        for s in [
+            "",
+            "Users",
+            "Users/me",
+            "Windows",
+            "Windows/System32/drivers",
+            "Program Files/App",
+            "Users/me/AppData",
+            "Users/me/AppData/Roaming/App",
+            "Users/me/AppData/Local/Temp",
+        ] {
+            assert!(refused(s), "{s} should be refused");
+        }
+        for s in [
+            "Users/me/Downloads",
+            "Users/me/Desktop/Windows",
+            "Program Files Backup",
+            "Users/me/AppData/Local/Temp/unzipped",
+        ] {
+            assert!(!refused(s), "{s} should be allowed");
+        }
+        if cfg!(windows) {
+            assert!(refused("WINDOWS/system32"));
+        }
+        // A temp folder in an odd place doesn't open anything up.
+        assert!(protects(&p("Windows/x"), &homes, &system, Some(&p(""))));
+    }
+
+    #[test]
+    fn notices_programs_and_projects() {
+        let root = temp_root("special");
+        let opts = Options::default();
+        touch(&root.join("a/setup.exe"), "");
+        touch(&root.join("a/b/photo.jpg"), "");
+        assert_eq!(scan(&root, &opts).special, None);
+        touch(&root.join("a/b/App.EXE"), "");
+        touch(&root.join("a/b/lib.dll"), "");
+        let program = Special::Program(root.join("a/b"));
+        assert_eq!(scan(&root, &opts).special, Some(program));
+        fs::create_dir(root.join(".git")).unwrap();
+        let project = Special::Project(root.clone());
+        assert_eq!(scan(&root, &opts).special, Some(project));
+        let _ = fs::remove_dir_all(&root);
     }
 }
 

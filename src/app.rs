@@ -12,6 +12,7 @@ use std::time::Duration;
 use eframe::egui::{self, Color32, RichText};
 
 use crate::history::{self, HistoryEntry};
+use crate::journal::Journal;
 use crate::logfile::{self, LogFile};
 use crate::preview::{Preview, PreviewRequest};
 use crate::settings::{Settings, Theme};
@@ -33,17 +34,20 @@ fn stamp(line: &str) -> String {
     )
 }
 
-/// A big run waiting for the user to say yes or no.
+/// A big or risky run waiting for the user to say yes or no.
 pub struct ConfirmRequest {
     root: PathBuf,
     scan: Scan,
+    /// Why this folder should probably be left alone.
+    warning: Option<String>,
     reply: Sender<bool>,
 }
 
 pub enum Msg {
     Log(Kind, String),
-    /// One folder finished; its report is kept for undo.
-    Finished(Report),
+    /// One folder finished; its report is kept for undo. After that, the record
+    /// that was written during the run can be deleted.
+    Finished(Report, Option<PathBuf>),
     /// An undo couldn't put everything back; this part goes back in the history.
     UndoLeft(HistoryEntry),
     Confirm(ConfirmRequest),
@@ -85,6 +89,8 @@ enum Job {
         recycle: bool,
         confirm_over: Option<usize>,
         preview: bool,
+        /// Keep a record during the run, so it can be undone after a crash.
+        journal: bool,
     },
     Undo(HistoryEntry),
 }
@@ -107,6 +113,9 @@ pub struct App {
     /// "Clear the undo history?" is showing.
     confirm_clear: bool,
     history: Vec<HistoryEntry>,
+    /// The run being undone right now. It stays in the saved history until that
+    /// is finished, in case the app is interrupted.
+    undoing: Option<HistoryEntry>,
     selected: usize,
     show_settings: bool,
     show_about: bool,
@@ -148,6 +157,7 @@ impl App {
             }
         };
 
+        let only_copy = args.listener.is_some();
         // Later launches (e.g. from the Explorer menu) send their folders here.
         if let Some(listener) = args.listener {
             let (tx, ctx) = (tx.clone(), cc.egui_ctx.clone());
@@ -157,12 +167,14 @@ impl App {
             });
         }
 
+        let loaded = if settings.enable_undo {
+            history::load(only_copy)
+        } else {
+            history::Loaded::default()
+        };
         let mut app = Self {
-            history: if settings.enable_undo {
-                history::load()
-            } else {
-                Vec::new()
-            },
+            history: loaded.entries,
+            undoing: None,
             settings,
             log: Vec::new(),
             log_file: LogFile::default(),
@@ -197,7 +209,10 @@ impl App {
             Kind::Info,
             "Ready. Drag & drop a folder, or click \"Select folder\".".into(),
         );
-        for note in args.notes {
+        for problem in loaded.problems {
+            app.push(Kind::Error, format!("ERROR: {problem}"));
+        }
+        for note in args.notes.into_iter().chain(loaded.notes) {
             app.push(Kind::Info, note);
         }
         // The Explorer menu from before the rename pointed at the old .exe.
@@ -247,15 +262,18 @@ impl App {
     }
 
     /// Saves the history and refreshes the tray menu after it changed.
-    fn history_changed(&mut self) {
+    /// Returns false if it couldn't be saved.
+    fn history_changed(&mut self) -> bool {
+        let saved = history::save(&mut self.history, self.undoing.as_ref());
         self.selected = self.history.len().saturating_sub(1);
-        if let Err(e) = history::save(&mut self.history) {
+        if let Err(e) = &saved {
             self.push(
                 Kind::Error,
                 format!("ERROR: could not save the undo history: {e}"),
             );
         }
         self.update_tray();
+        saved.is_ok()
     }
 
     fn push(&mut self, kind: Kind, line: String) {
@@ -285,6 +303,7 @@ impl App {
             recycle: s.use_recycle_bin,
             confirm_over: s.confirm_large.then_some(s.confirm_over),
             preview: s.preview,
+            journal: s.enable_undo,
         };
         self.queue.push_back(job);
         self.start_next(ctx);
@@ -323,6 +342,7 @@ impl App {
                     recycle,
                     confirm_over,
                     preview,
+                    journal,
                 } => {
                     let count = folders.len();
                     for (i, folder) in folders.into_iter().enumerate() {
@@ -354,6 +374,7 @@ impl App {
                         };
                         let scan = suction::scan(&root, &options, &mut hooks);
                         let mut files = scan.files;
+                        let warning = scan.special.as_ref().map(|s| s.warning());
                         if cancel.load(Ordering::Relaxed) {
                             log(
                                 Kind::Info,
@@ -391,6 +412,7 @@ impl App {
                                     root: root.clone(),
                                     items: plan.items,
                                     filtered: plan.filtered,
+                                    warning,
                                     reply,
                                 }));
                                 answer = wait.recv().unwrap_or(None);
@@ -411,13 +433,14 @@ impl App {
                             if let Ok(mut s) = status.lock() {
                                 s.preview = false;
                             }
-                        } else if let Some(limit) = confirm_over
-                            && scan.files > limit
+                        } else if warning.is_some()
+                            || confirm_over.is_some_and(|limit| scan.files > limit)
                         {
                             let (reply, answer) = channel();
                             send(Msg::Confirm(ConfirmRequest {
                                 root: root.clone(),
                                 scan,
+                                warning,
                                 reply,
                             }));
                             if !answer.recv().unwrap_or(false) {
@@ -431,6 +454,21 @@ impl App {
                                 continue;
                             }
                         }
+                        let mut journal = if journal {
+                            Journal::start(&history::journal_dir(), &root)
+                                .inspect_err(|e| {
+                                    log(
+                                        Kind::Error,
+                                        format!(
+                                            "ERROR: could not save an undo record during the run: {e}. \
+                                             Undo will work once the run is finished, but not if it is interrupted."
+                                        ),
+                                    )
+                                })
+                                .ok()
+                        } else {
+                            None
+                        };
                         let mut hooks = Hooks {
                             log: &mut log,
                             progress: &mut progress,
@@ -442,6 +480,7 @@ impl App {
                                 &options,
                                 files,
                                 prints,
+                                journal.as_mut(),
                                 &mut suction::RecycleBin,
                                 &mut hooks,
                             )
@@ -451,11 +490,13 @@ impl App {
                                 &options,
                                 files,
                                 prints,
+                                journal.as_mut(),
                                 &mut suction::DeletePermanently,
                                 &mut hooks,
                             )
                         };
-                        send(Msg::Finished(report));
+                        let record = journal.map(|j| j.path().to_path_buf());
+                        send(Msg::Finished(report, record));
                     }
                 }
                 Job::Undo(entry) => {
@@ -535,6 +576,9 @@ impl App {
     fn undo(&mut self, ctx: &egui::Context, index: usize) {
         if self.can_undo() && index < self.history.len() {
             let entry = self.history.remove(index);
+            let mut undoing = entry.clone();
+            undoing.report.undoing = true;
+            self.undoing = Some(undoing);
             self.history_changed();
             self.queue.push_back(Job::Undo(entry));
             self.start_next(ctx);
@@ -1125,8 +1169,16 @@ impl App {
         let mut answer = None;
         egui::Modal::new(egui::Id::unique("confirm")).show(ctx, |ui| {
             ui.set_width(460.0);
-            ui.heading("Big folder");
+            ui.heading(if req.warning.is_some() {
+                "Are you sure?"
+            } else {
+                "Big folder"
+            });
             ui.add_space(6.0);
+            if let Some(warning) = &req.warning {
+                ui.colored_label(ui.visuals().error_fg_color, warning);
+                ui.add_space(6.0);
+            }
             ui.label(format!(
                 "This will move {} files out of {} subfolders into:",
                 group_digits(req.scan.files),
@@ -1665,18 +1717,26 @@ impl eframe::App for App {
                     }
                 }
                 Msg::UndoLeft(entry) => {
+                    self.undoing = None;
                     self.history.push(entry);
                     // Back in its place by date ("YYYY-MM-DD HH:MM" sorts in time order).
                     self.history.sort_by(|a, b| a.when.cmp(&b.when));
                     self.history_changed();
                 }
-                Msg::Finished(report) => {
+                Msg::Finished(report, record) => {
+                    let mut saved = true;
                     if self.settings.enable_undo && report.changed_anything() {
                         self.history.push(HistoryEntry::new(report));
-                        self.history_changed();
+                        saved = self.history_changed();
+                    }
+                    if let Some(record) = record.filter(|_| saved) {
+                        let _ = std::fs::remove_file(record);
                     }
                 }
                 Msg::JobDone => {
+                    if self.undoing.take().is_some() {
+                        self.history_changed();
+                    }
                     self.busy = false;
                     self.log_file.flush();
                     self.start_next(ctx);
