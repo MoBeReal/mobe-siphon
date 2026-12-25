@@ -20,6 +20,9 @@ pub struct Request {
     /// Folders to pull up. Empty means "just show the window".
     pub folders: Vec<String>,
     pub show: bool,
+    /// Use this saved profile for the folders instead of the current options.
+    #[serde(default)]
+    pub profile: Option<String>,
 }
 
 pub enum Start {
@@ -37,7 +40,7 @@ fn socket_name() -> String {
 }
 
 /// Decides whether this launch is the first copy.
-pub fn start(folders: &[PathBuf], show: bool) -> Start {
+pub fn start(folders: &[PathBuf], show: bool, profile: Option<String>) -> Start {
     // Folders must travel as text; in the rare case one can't, run on our own.
     let Some(folders) = folders
         .iter()
@@ -46,7 +49,11 @@ pub fn start(folders: &[PathBuf], show: bool) -> Start {
     else {
         return Start::First(None);
     };
-    let request = Request { folders, show };
+    let request = Request {
+        folders,
+        show,
+        profile,
+    };
     let Ok(name) = socket_name().to_ns_name::<GenericNamespaced>() else {
         return Start::First(None);
     };
@@ -60,6 +67,20 @@ pub fn start(folders: &[PathBuf], show: bool) -> Start {
         match ListenerOptions::new().name(name.clone()).create_sync() {
             Ok(listener) => return Start::First(Some(listener)),
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    Start::First(None)
+}
+
+/// After an update: waits for the old version to close and takes its place.
+/// (Handing over to it, as `start` does, would close the new version instead.)
+pub fn take_over() -> Start {
+    if let Ok(name) = socket_name().to_ns_name::<GenericNamespaced>() {
+        for _ in 0..300 {
+            match ListenerOptions::new().name(name.clone()).create_sync() {
+                Ok(listener) => return Start::First(Some(listener)),
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
         }
     }
     Start::First(None)

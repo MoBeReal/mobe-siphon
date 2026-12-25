@@ -45,6 +45,8 @@ pub struct StartArgs {
     pub start_hidden: bool,
     /// Folders to pull up at once (from the Explorer right-click menu).
     pub folders: Vec<PathBuf>,
+    /// The saved profile to use for these folders.
+    pub profile: Option<String>,
     /// Receives later launches (see `single_instance`).
     pub listener: Option<interprocess::local_socket::Listener>,
     /// What was carried over from the old name, for the log.
@@ -55,23 +57,39 @@ fn main() -> eframe::Result {
     let mut args = StartArgs {
         start_hidden: false,
         folders: Vec::new(),
+        profile: None,
         listener: None,
         notes: Vec::new(),
     };
+    let mut updated = false;
     for a in std::env::args_os().skip(1) {
         if a == "--tray" {
             args.start_hidden = true;
+        } else if a == update::UPDATED_ARG {
+            updated = true;
+        } else if let Some(name) = a.to_str().and_then(|a| a.strip_prefix(PROFILE_ARG)) {
+            args.profile = Some(decode_argument(name));
         } else {
             args.folders.push(folder_argument(a));
         }
     }
 
     // If the app is already running, give it our folders and stop here.
-    match single_instance::start(&args.folders, !args.start_hidden) {
+    let start = if updated {
+        single_instance::take_over()
+    } else {
+        single_instance::start(&args.folders, !args.start_hidden, args.profile.clone())
+    };
+    match start {
         single_instance::Start::Handed => return Ok(()),
         single_instance::Start::First(listener) => args.listener = listener,
     }
     args.notes = migrate::carry_over_from_old_name();
+    if updated {
+        args.notes
+            .push(format!("Updated to version {}.", update::CURRENT));
+    }
+    update::clean_up();
 
     let (rgba, width, height) = decode_png(WINDOW_ICON_PNG);
     let options = eframe::NativeOptions {
@@ -104,6 +122,44 @@ pub fn decode_png(png: &[u8]) -> (Vec<u8>, u32, u32) {
     (img.into_raw(), w, h)
 }
 
+/// Comes before the name of a profile on the command line.
+pub const PROFILE_ARG: &str = "--profile=";
+
+/// Writes text so that nothing in it means something to Windows or Explorer in
+/// a command: "Big photos" becomes "Big=20photos".
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn encode_argument(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b if b.is_ascii_alphanumeric() => char::from(b).to_string(),
+            b => format!("={b:02X}"),
+        })
+        .collect()
+}
+
+/// The opposite of [`encode_argument`]. Text that isn't encoded stays as it is.
+fn decode_argument(text: &str) -> String {
+    let mut out = Vec::new();
+    let mut rest = text.as_bytes();
+    while let Some((&b, tail)) = rest.split_first() {
+        let code = tail
+            .get(..2)
+            .filter(|_| b == b'=')
+            .and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok());
+        match code {
+            Some(byte) => {
+                out.push(byte);
+                rest = &tail[2..];
+            }
+            None => {
+                out.push(b);
+                rest = tail;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// A folder from the command line. For the root of a drive, the Explorer menu passes
 /// `"D:\"`, where the backslash turns the closing quote into part of the text: `D:"`.
 fn folder_argument(arg: OsString) -> PathBuf {
@@ -116,6 +172,32 @@ fn folder_argument(arg: OsString) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_names_survive_the_command_line() {
+        for name in ["Photos", "Big photos", "100% \"Été\" & more\\", "a=20b"] {
+            let encoded = encode_argument(name);
+            assert!(
+                encoded
+                    .bytes()
+                    .all(|b| b == b'=' || b.is_ascii_alphanumeric())
+            );
+            assert_eq!(decode_argument(&encoded), name);
+        }
+        assert_eq!(decode_argument("My photos="), "My photos=");
+    }
+
+    /// The release notes come from there, so a release without them would fail.
+    #[test]
+    fn this_version_is_in_the_changelog() {
+        let heading = format!("## {}", env!("CARGO_PKG_VERSION"));
+        assert!(
+            include_str!("../CHANGELOG.md")
+                .lines()
+                .any(|l| l.trim_end() == heading),
+            "add \"{heading}\" to CHANGELOG.md"
+        );
+    }
 
     #[test]
     fn drive_roots_from_explorer() {

@@ -28,6 +28,8 @@ const SYNC_EVERY: Duration = Duration::from_millis(200);
 struct Header {
     when: String,
     root: PathBuf,
+    #[serde(default)]
+    each_subfolder: bool,
 }
 
 /// Something a run is about to do.
@@ -49,7 +51,7 @@ pub struct Journal {
 
 impl Journal {
     /// Starts the file for a run on `root`, in the folder `dir`.
-    pub fn start(dir: &Path, root: &Path) -> std::io::Result<Self> {
+    pub fn start(dir: &Path, root: &Path, each_subfolder: bool) -> std::io::Result<Self> {
         static COUNT: AtomicUsize = AtomicUsize::new(0);
         fs::create_dir_all(dir)?;
         let now = chrono::Local::now();
@@ -70,6 +72,7 @@ impl Journal {
         journal.line(&Header {
             when: now.format("%Y-%m-%d %H:%M").to_string(),
             root: root.to_path_buf(),
+            each_subfolder,
         })?;
         Ok(journal)
     }
@@ -108,6 +111,7 @@ fn read(text: &str) -> Option<HistoryEntry> {
     }
     let mut report = Report {
         root: header.root,
+        each_subfolder: header.each_subfolder,
         interrupted: true,
         ..Default::default()
     };
@@ -124,6 +128,7 @@ fn read(text: &str) -> Option<HistoryEntry> {
     report.changed_anything().then_some(HistoryEntry {
         when: header.when,
         report,
+        id: 0,
     })
 }
 

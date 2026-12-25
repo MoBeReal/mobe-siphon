@@ -40,6 +40,7 @@ builds open no console window. The colorful icon is built into the .exe
 |---|---|
 | Theme | **Light**, **Dark** or **Follow Windows** (the default), which uses the app mode set in Windows. |
 | Keep window on top | Keeps the window above other windows. |
+| Pull up within each subfolder | Keeps the first level of subfolders and pulls files up into each of those, instead of into the folder you dropped. Dropping `Shows` tidies up `Season 1` and `Season 2` separately. Files directly in `Shows` are left alone, and duplicates are only looked for within one subfolder. |
 | Remove empty folders | Subfolders that end up empty are removed. When this is off, they are left in place. |
 | Duplicate files | What to do when a file has exactly the same content (compared by BLAKE3 fingerprint, whatever its name; only files of the same size are read, and each file at most once) as a file already in the folder. **Don't check**: the files are moved as usual. **Remove the extra copies**: the copy is removed instead of moved. **Keep all, add _DUPLICATE to their names**: every copy is kept and gets `_DUPLICATE` before its extension, including the one that was already there (`photo.jpg` → `photo_DUPLICATE.jpg`, `photo_DUPLICATE (1).jpg`, …). Identical files that were both already in the folder are marked too. Empty (0-byte) files are never treated as duplicates. (Remove mode never deletes files that were already in the folder.) |
 | Delete using the Recycle Bin | When this is off, duplicates and empty folders are deleted for good. |
@@ -47,9 +48,9 @@ builds open no console window. The colorful icon is built into the .exe
 | Preview before moving | Shows everything a run would do before anything happens, with a tick box for each item. See below. |
 | Enable Undo | Keeps the history of runs. |
 | Ask before moving more than N files | Shows a "Move 1,240 files from 85 folders into …?" check before big runs. N is 200 by default; change it in the settings window. Not asked when there is a preview. |
-| Check for updates at startup | Once a day, asks GitHub whether a newer release exists and offers to download it. Nothing is installed automatically. You can also check any time with **Help → Check for updates**. |
+| Check for updates at startup | Once a day, asks GitHub whether a newer release exists and offers to download it. **Update now** downloads the new version, checks it against the SHA-256 that GitHub lists, replaces this .exe and restarts the app. Nothing is installed unless you choose that. You can also check any time with **Help → Check for updates**. |
 | Exit when finished | Closes the app after a run. This is handy with the right-click menu. |
-| Add to Explorer right-click menu | Right-click a folder, or the empty space inside one, and choose "Pull files up with MoBe". On Windows 11 it's under "Show more options". The menu is registered for the .exe's current location, so if you move the .exe, turn this off and on again. |
+| Add to Explorer right-click menu | Right-click a folder, or the empty space inside one, and choose "Pull files up with MoBe". On Windows 11 it's under "Show more options". The menu is registered for the .exe's current location, so if you move the .exe, turn this off and on again. Saved profiles (the first 16) are in a second item, **MoBe Siphon profiles**: picking one uses it for that folder and leaves the options in the window as they are. |
 
 **Options → More settings…**
 
@@ -67,7 +68,11 @@ Tick **Filters** to pull up only some of the files:
 * only some file types, or all except some (**Add…** fills in a whole group,
   such as Images);
 * skip files that are too small or too large;
-* leave subfolders with certain names alone, such as `Sample`.
+* leave subfolders with certain names alone, such as `Sample`;
+* only some file names, or all except some. `*` stands for any text and `?` for
+  one character (`IMG_*.jpg`); without them, the text can be anywhere in the name;
+* only files changed in the last days, not changed in the last days, or changed
+  between two dates.
 
 Files that are left out stay in their folders. Filters are saved in profiles.
 
@@ -80,12 +85,17 @@ and empty folders to remove. Untick anything you don't want, then choose
 while the preview is open. With `{n}` in the name, or when names clash, the
 numbers can shift if you untick files.
 
+**Results**
+
+After a run, a line above the drop area says what happened, with **Undo** and
+**Open folder** buttons. Problems are counted there and explained in the log.
+
 **Toolbar**
 
 * **Profile** holds saved sets of options, such as "Photos" with sorting on.
   Choose **Save current options as…** to add one and pick it from the list to
   use it. A profile covers duplicates, empty folders, the Recycle Bin, filters,
-  renaming, sorting and the preview.
+  renaming, sorting, the preview and pulling up within each subfolder.
 * **Undo last** undoes the most recent run.
 * **History** lists the runs. **Undo selected** undoes any one of them.
   Each run in the list has a ✖ button that removes it from the history, and
@@ -137,6 +147,7 @@ GitHub builds and tests the app on Windows every time you push (see the
 
 1. Change `version` in `Cargo.toml`, for example to `0.7.0`, and run
    `cargo build` so `Cargo.lock` picks up the new version.
+   Add a `## 0.7.0` section to `CHANGELOG.md`: it becomes the release notes.
 2. Commit and push:
    ```
    git commit -am "Version 0.7.0"
@@ -149,8 +160,8 @@ GitHub builds and tests the app on Windows every time you push (see the
    ```
 
 GitHub then builds the .exe and publishes a release named after the tag, with
-`MoBeSiphon-v0.7.0-windows-x64.exe` attached and notes listing the
-changes. The build stops if the tag doesn't match the version in `Cargo.toml`.
+`MoBeSiphon-v0.7.0-windows-x64.exe` attached and the notes from
+`CHANGELOG.md`. The build stops if the tag doesn't match the version in `Cargo.toml`.
 You can edit the release notes on GitHub afterwards; the app shows them in its
 "Update available" window.
 
@@ -166,7 +177,7 @@ repository is **public**.
   undo record of a run while it is still going.
 * `src/single_instance.rs` makes sure only one copy of the app runs. The
   copies talk over a named pipe.
-* `src/update.rs` checks GitHub for a newer release.
+* `src/update.rs` checks GitHub for a newer release and installs it.
 * `.github/workflows/build.yml` is the automatic Windows build and release.
 * `src/tray.rs` is the tray icon and `src/context_menu.rs` is the Explorer
   menu. Both are Windows only.

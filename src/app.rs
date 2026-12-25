@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,7 +18,7 @@ use crate::preview::{Preview, PreviewRequest};
 use crate::settings::{Settings, Theme};
 use crate::single_instance::{self, Request};
 use crate::suction::{
-    self, Duplicates, Hooks, Kind, Options, Progress, Report, Scan, Stage, TypeFilter,
+    self, DateFilter, Duplicates, Hooks, Kind, Options, Progress, Report, Scan, Stage, TypeFilter,
     default_categories,
 };
 use crate::update::{self, Outcome, Release};
@@ -34,10 +34,32 @@ fn stamp(line: &str) -> String {
     )
 }
 
+/// How a run or an undo ended, shown above the drop area.
+pub struct RunResult {
+    root: PathBuf,
+    text: String,
+    problems: usize,
+    /// Its entry in the history, for the Undo button.
+    history_id: Option<u64>,
+}
+
+/// "Update now" at work.
+enum Updating {
+    Downloading {
+        done: Arc<AtomicU64>,
+        size: u64,
+        cancel: Arc<AtomicBool>,
+    },
+    /// Downloaded and checked; installed as soon as no job is running.
+    Ready(PathBuf),
+    Failed(String),
+}
+
 /// A big or risky run waiting for the user to say yes or no.
 pub struct ConfirmRequest {
     root: PathBuf,
     scan: Scan,
+    each_subfolder: bool,
     /// Why this folder should probably be left alone.
     warning: Option<String>,
     reply: Sender<bool>,
@@ -48,6 +70,10 @@ pub enum Msg {
     /// One folder finished; its report is kept for undo. After that, the record
     /// that was written during the run can be deleted.
     Finished(Report, Option<PathBuf>),
+    /// Something to show in the window about a folder.
+    Result(RunResult),
+    /// "Update now" has the new version, or didn't get it.
+    Downloaded(Result<PathBuf, String>),
     /// An undo couldn't put everything back; this part goes back in the history.
     UndoLeft(HistoryEntry),
     Confirm(ConfirmRequest),
@@ -108,6 +134,9 @@ pub struct App {
     confirm: Option<ConfirmRequest>,
     /// Shown instead of the drop area until it is answered.
     preview: Option<Preview>,
+    /// How the last runs ended.
+    results: Vec<RunResult>,
+    updating: Option<Updating>,
     /// Name being typed in "Save as profile", while that is showing.
     new_profile: Option<String>,
     /// "Clear the undo history?" is showing.
@@ -132,6 +161,9 @@ pub struct App {
     tray: Option<crate::tray::Tray>,
     #[cfg(windows)]
     context_menu: bool,
+    /// The profiles that are in the Explorer menu.
+    #[cfg(windows)]
+    menu_profiles: Vec<String>,
 }
 
 impl App {
@@ -186,6 +218,8 @@ impl App {
             status: Arc::default(),
             confirm: None,
             preview: None,
+            results: Vec::new(),
+            updating: None,
             new_profile: None,
             confirm_clear: false,
             selected: 0,
@@ -202,6 +236,8 @@ impl App {
             tray,
             #[cfg(windows)]
             context_menu: crate::context_menu::is_registered(),
+            #[cfg(windows)]
+            menu_profiles: crate::context_menu::profiles(),
         };
         app.selected = app.history.len().saturating_sub(1);
         app.start_hidden = args.start_hidden && app.has_tray() && args.folders.is_empty();
@@ -234,7 +270,7 @@ impl App {
         }
         app.update_tray();
         if !args.folders.is_empty() {
-            app.enqueue_folders(&cc.egui_ctx, args.folders);
+            app.enqueue_folders(&cc.egui_ctx, args.folders, args.profile);
         }
         app
     }
@@ -295,11 +331,52 @@ impl App {
         }
     }
 
-    fn enqueue_folders(&mut self, ctx: &egui::Context, folders: Vec<PathBuf>) {
-        let s = &self.settings;
+    /// `profile`: use this saved profile instead of the options in the window.
+    fn enqueue_folders(
+        &mut self,
+        ctx: &egui::Context,
+        folders: Vec<PathBuf>,
+        profile: Option<String>,
+    ) {
+        if !self.busy {
+            self.results.clear();
+        }
+        let mut s = self.settings.clone();
+        let problem = match &profile {
+            Some(name) if s.find_profile(name).is_none() => {
+                Some(format!("there is no profile called \"{name}\""))
+            }
+            Some(name) => {
+                s.use_profile(name);
+                self.push(Kind::Info, format!("Using the profile \"{name}\"."));
+                None
+            }
+            None => None,
+        };
+        let options = s.options();
+        // Better nothing than a run with half of the filters.
+        let problem = problem.or_else(|| {
+            let e = options.filters.as_ref()?.problem()?;
+            Some(format!("the filters can't be used: {e}"))
+        });
+        if let Some(problem) = problem {
+            for root in folders {
+                self.push(
+                    Kind::Error,
+                    format!("ERROR: {}: {problem}", suction::display(&root)),
+                );
+                self.results.push(RunResult {
+                    root,
+                    text: format!("not started: {problem}"),
+                    problems: 1,
+                    history_id: None,
+                });
+            }
+            return;
+        }
         let job = Job::Suction {
             folders,
-            options: s.options(),
+            options,
             recycle: s.use_recycle_bin,
             confirm_over: s.confirm_large.then_some(s.confirm_over),
             preview: s.preview,
@@ -364,6 +441,12 @@ impl App {
                             Ok(root) => root,
                             Err(e) => {
                                 log(Kind::Error, format!("ERROR: {e}"));
+                                send(Msg::Result(RunResult {
+                                    root: folder,
+                                    text: format!("not started. {e}"),
+                                    problems: 1,
+                                    history_id: None,
+                                }));
                                 continue;
                             }
                         };
@@ -398,6 +481,16 @@ impl App {
                             let mut answer = None;
                             if plan.items.is_empty() && !cancel.load(Ordering::Relaxed) {
                                 let left = plan.filtered;
+                                let nothing = Report {
+                                    filtered: left,
+                                    ..Default::default()
+                                };
+                                send(Msg::Result(RunResult {
+                                    root: root.clone(),
+                                    text: nothing.outcome(),
+                                    problems: 0,
+                                    history_id: None,
+                                }));
                                 log(
                                     Kind::Info,
                                     format!(
@@ -410,6 +503,7 @@ impl App {
                                 let (reply, wait) = channel();
                                 send(Msg::Preview(PreviewRequest {
                                     root: root.clone(),
+                                    each_subfolder: options.each_subfolder,
                                     items: plan.items,
                                     filtered: plan.filtered,
                                     warning,
@@ -440,6 +534,7 @@ impl App {
                             send(Msg::Confirm(ConfirmRequest {
                                 root: root.clone(),
                                 scan,
+                                each_subfolder: options.each_subfolder,
                                 warning,
                                 reply,
                             }));
@@ -455,7 +550,7 @@ impl App {
                             }
                         }
                         let mut journal = if journal {
-                            Journal::start(&history::journal_dir(), &root)
+                            Journal::start(&history::journal_dir(), &root, options.each_subfolder)
                                 .inspect_err(|e| {
                                     log(
                                         Kind::Error,
@@ -506,8 +601,24 @@ impl App {
                         cancel: &cancel,
                     };
                     let result = suction::undo(&entry.report, &mut hooks);
+                    let files = match result.put_back {
+                        1 => "1 file put back".to_string(),
+                        n => format!("{} files put back", group_digits(n)),
+                    };
+                    let word = if cancel.load(Ordering::Relaxed) {
+                        "Undo canceled"
+                    } else {
+                        "Undo"
+                    };
+                    send(Msg::Result(RunResult {
+                        root: entry.report.root.clone(),
+                        text: format!("{word}: {files}"),
+                        problems: result.errors,
+                        history_id: None,
+                    }));
                     if result.left.changed_anything() {
                         send(Msg::UndoLeft(HistoryEntry {
+                            id: 0,
                             when: entry.when,
                             report: result.left,
                         }));
@@ -564,7 +675,7 @@ impl App {
             .set_parent(frame)
             .pick_folder()
         {
-            Some(folder) => self.enqueue_folders(ctx, vec![folder]),
+            Some(folder) => self.enqueue_folders(ctx, vec![folder], None),
             None => self.push(Kind::Info, "Open command canceled.".into()),
         }
     }
@@ -579,6 +690,7 @@ impl App {
             let mut undoing = entry.clone();
             undoing.report.undoing = true;
             self.undoing = Some(undoing);
+            self.results.clear();
             self.history_changed();
             self.queue.push_back(Job::Undo(entry));
             self.start_next(ctx);
@@ -688,6 +800,11 @@ impl App {
                     self.apply_window_level(&ctx);
                 }
                 let s = &mut self.settings;
+                ui.checkbox(&mut s.each_subfolder, "Pull up within each subfolder")
+                    .on_hover_text(
+                        "Keeps the first level of subfolders and pulls files up into those. For \
+                         example, dropping Shows tidies up Season 1 and Season 2 separately.",
+                    );
                 ui.checkbox(&mut s.remove_empty_dirs, "Remove empty folders");
                 ui.label("Duplicate files (same content as a file already there):")
                     .on_hover_text("Contents are compared by their BLAKE3 fingerprint, whatever the file names. Empty files are never duplicates.");
@@ -726,6 +843,7 @@ impl App {
                         match result {
                             Ok(()) => {
                                 self.context_menu = on;
+                                self.menu_profiles = crate::context_menu::profiles();
                                 let msg = if on { "Added to the Explorer right-click menu." } else { "Removed from the Explorer right-click menu." };
                                 self.push(Kind::Info, msg.into());
                             }
@@ -911,6 +1029,105 @@ impl App {
         }
     }
 
+    /// How the last runs ended, with buttons to undo them or look at the folder.
+    fn results_strip(&mut self, ui: &mut egui::Ui) {
+        let (mut undo, mut close) = (None, false);
+        egui::ScrollArea::vertical()
+            .max_height(110.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for (i, r) in self.results.iter().enumerate() {
+                    let layout = egui::Layout::right_to_left(egui::Align::Center);
+                    let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+                    ui.allocate_ui_with_layout(size, layout, |ui| {
+                        // One button closes the whole strip.
+                        let close_button = egui::Button::new("✖").small();
+                        if ui
+                            .add_visible(i == 0, close_button)
+                            .on_hover_text("Hide")
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                        if r.root.is_dir() && ui.button("Open folder").clicked() {
+                            logfile::open_folder(&r.root);
+                        }
+                        let entry = r
+                            .history_id
+                            .and_then(|id| self.history.iter().position(|h| h.id == id));
+                        if let Some(index) = entry
+                            && ui
+                                .add_enabled(self.can_undo(), egui::Button::new("↩ Undo"))
+                                .clicked()
+                        {
+                            undo = Some(index);
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let v = ui.visuals();
+                            let (mark, color) = if r.problems > 0 {
+                                ("⚠", v.warn_fg_color)
+                            } else {
+                                ("✔", v.strong_text_color())
+                            };
+                            ui.label(RichText::new(mark).color(color));
+                            let name = r.root.file_name().map_or_else(
+                                || suction::display(&r.root),
+                                |n| n.to_string_lossy().into_owned(),
+                            );
+                            let problems = match r.problems {
+                                _ if r.history_id.is_none()
+                                    && r.text.starts_with("not started") =>
+                                {
+                                    String::new()
+                                }
+                                0 => String::new(),
+                                1 => " · 1 problem, see the log".into(),
+                                n => format!(" · {} problems, see the log", group_digits(n)),
+                            };
+                            let text = format!("{name}: {}{problems}", r.text);
+                            ui.add(egui::Label::new(RichText::new(&text).color(color)).truncate())
+                                .on_hover_text(format!(
+                                    "{}\n{}{problems}",
+                                    suction::display(&r.root),
+                                    r.text
+                                ));
+                        });
+                    });
+                }
+            });
+        if close {
+            self.results.clear();
+        }
+        if let Some(index) = undo {
+            self.undo(&ui.ctx().clone(), index);
+        }
+    }
+
+    /// Keeps the profiles in the Explorer menu the same as the saved ones.
+    #[cfg(windows)]
+    fn sync_context_menu(&mut self) {
+        if !self.context_menu {
+            return;
+        }
+        let names: Vec<String> = self
+            .settings
+            .profiles
+            .iter()
+            .take(crate::context_menu::MAX_PROFILES)
+            .map(|p| p.name.clone())
+            .collect();
+        if names == self.menu_profiles {
+            return;
+        }
+        if let Err(e) = crate::context_menu::set_profiles(&names) {
+            self.push(
+                Kind::Error,
+                format!("ERROR: could not update the profiles in the Explorer menu: {e}"),
+            );
+        }
+        self.menu_profiles = names; // also after an error: don't try all the time
+    }
+
     /// The list of profiles: pick, save, remove.
     fn profile_box(&mut self, ui: &mut egui::Ui) {
         let current = self
@@ -1037,6 +1254,9 @@ impl App {
     fn active_options_line(&self) -> String {
         let s = &self.settings;
         let mut on = Vec::new();
+        if s.each_subfolder {
+            on.push("within each subfolder");
+        }
         match s.duplicates {
             Duplicates::Keep => {}
             Duplicates::Remove => on.push("remove duplicates"),
@@ -1180,9 +1400,14 @@ impl App {
                 ui.add_space(6.0);
             }
             ui.label(format!(
-                "This will move {} files out of {} subfolders into:",
+                "This will move {} files out of {} subfolders{}:",
                 group_digits(req.scan.files),
-                group_digits(req.scan.folders)
+                group_digits(req.scan.folders),
+                if req.each_subfolder {
+                    ", within each subfolder of"
+                } else {
+                    " into"
+                }
             ));
             ui.label(RichText::new(suction::display(&req.root)).strong());
             ui.add_space(4.0);
@@ -1448,6 +1673,54 @@ impl App {
     }
 
     /// "Version 0.5.0 is available" with the release notes.
+    fn download_update(&mut self, ctx: &egui::Context, new: update::Installable) {
+        let (done, cancel) = (
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        self.updating = Some(Updating::Downloading {
+            done: done.clone(),
+            size: new.size,
+            cancel: cancel.clone(),
+        });
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let result = std::env::current_exe()
+                .map_err(|e| e.to_string())
+                .and_then(|exe| update::download(&new, &exe, &done, &cancel));
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(Msg::Downloaded(result));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn cancel_update(&mut self) {
+        match &self.updating {
+            Some(Updating::Downloading { cancel, .. }) => cancel.store(true, Ordering::Relaxed),
+            Some(Updating::Ready(file)) => drop(std::fs::remove_file(file)),
+            _ => {}
+        }
+        self.updating = None;
+    }
+
+    /// Replaces this .exe, starts the new version and quits.
+    fn install_update(&mut self, ctx: &egui::Context, file: &std::path::Path) {
+        let result = std::env::current_exe()
+            .map_err(|e| e.to_string())
+            .and_then(|exe| update::install(&exe, file, update::start_updated));
+        match result {
+            Ok(()) => {
+                self.updating = None;
+                self.exit(ctx);
+            }
+            Err(e) => {
+                self.push(Kind::Error, format!("ERROR: the update didn't work: {e}"));
+                self.updating = Some(Updating::Failed(e));
+            }
+        }
+    }
+
     fn update_window(&mut self, ctx: &egui::Context) {
         if let Some(note) = &self.update_note {
             let mut close = false;
@@ -1471,6 +1744,7 @@ impl App {
         }
 
         let Some(release) = &self.update else { return };
+        let installable = release.installable.as_ref().filter(|_| cfg!(windows));
         let mut open = true;
         let mut action = None;
         egui::Window::new("Update available").anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
@@ -1487,11 +1761,47 @@ impl App {
                 });
             }
             ui.add_space(10.0);
+            match &self.updating {
+                Some(Updating::Downloading { done, size, .. }) => {
+                    let done = done.load(Ordering::Relaxed);
+                    let text = format!("Downloading: {} of {}", size_text(done), size_text(*size));
+                    ui.add(egui::ProgressBar::new(done as f32 / *size as f32).text(text));
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                    if ui.button("Cancel").clicked() {
+                        action = Some("cancel");
+                    }
+                    return;
+                }
+                Some(Updating::Ready(_)) => {
+                    ui.label("Downloaded. The app restarts as soon as the current job is finished.");
+                    return;
+                }
+                Some(Updating::Failed(e)) => {
+                    ui.colored_label(ui.visuals().error_fg_color, format!("The update didn't work: {e}"));
+                    ui.add_space(6.0);
+                }
+                None => {}
+            }
             ui.horizontal(|ui| {
+                if installable.is_some()
+                    && ui
+                        .button(RichText::new("Update now").strong())
+                        .on_hover_text("Downloads the new version, puts it in place of this one and restarts the app")
+                        .clicked()
+                {
+                    action = Some("install");
+                }
+                let failed = matches!(self.updating, Some(Updating::Failed(_)));
+                if installable.is_some() && !failed {
+                    return;
+                }
                 let download = ui.add_enabled(release.download_url.is_some(), egui::Button::new(RichText::new("Download").strong()));
                 if download.on_hover_text("Downloads the new .exe in your browser").on_disabled_hover_text("No .exe is attached to this release").clicked() {
                     action = Some("download");
                 }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
                 if ui.button("Release page").clicked() {
                     action = Some("page");
                 }
@@ -1502,10 +1812,18 @@ impl App {
                     action = Some("later");
                 }
             });
-            ui.add_space(4.0);
-            ui.label(RichText::new("Close the app (tray icon → Exit) and replace the old .exe with the new one.").weak());
+            if installable.is_none() {
+                ui.add_space(4.0);
+                ui.label(RichText::new("Close the app (tray icon → Exit) and replace the old .exe with the new one.").weak());
+            }
         });
         match action {
+            Some("install") => {
+                if let Some(new) = installable.cloned() {
+                    self.download_update(ctx, new);
+                }
+            }
+            Some("cancel") => self.cancel_update(),
             Some("download") => {
                 if let Some(url) = &release.download_url {
                     logfile::open_url(url);
@@ -1513,11 +1831,18 @@ impl App {
             }
             Some("page") => logfile::open_url(&release.page_url),
             Some("skip") => {
+                self.updating = None;
                 self.settings.skipped_version = release.version.clone();
                 self.update = None;
             }
-            Some(_) => self.update = None,
-            None if !open => self.update = None,
+            Some(_) => {
+                self.update = None;
+                self.updating = None;
+            }
+            None if !open => {
+                self.cancel_update();
+                self.update = None;
+            }
             None => {}
         }
     }
@@ -1619,6 +1944,74 @@ fn filter_strip(ui: &mut egui::Ui, s: &mut Settings) {
                 .desired_width(260.0),
         );
     });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Names:");
+        ui.radio_value(&mut f.by_name, TypeFilter::All, "all");
+        ui.radio_value(&mut f.by_name, TypeFilter::Only, "only");
+        ui.radio_value(&mut f.by_name, TypeFilter::Skip, "all except");
+        ui.add_enabled(
+            f.by_name != TypeFilter::All,
+            egui::TextEdit::singleline(&mut f.names)
+                .hint_text("e.g. sample, IMG_*.jpg")
+                .desired_width(180.0),
+        )
+        .on_hover_text(
+            "Separate names with commas. * stands for any text and ? for one character. \
+             Without them, the text can be anywhere in the name.",
+        );
+        ui.separator();
+        ui.label("Last changed:");
+        egui::ComboBox::from_id_salt("dates")
+            .width(150.0)
+            .selected_text(date_filter_text(f.dates))
+            .show_ui(ui, |ui| {
+                for d in [
+                    DateFilter::Any,
+                    DateFilter::Newer,
+                    DateFilter::Older,
+                    DateFilter::Between,
+                ] {
+                    ui.selectable_value(&mut f.dates, d, date_filter_text(d));
+                }
+            });
+        match f.dates {
+            DateFilter::Any => {}
+            DateFilter::Newer | DateFilter::Older => {
+                f.days = f.days.max(1);
+                ui.add(egui::DragValue::new(&mut f.days).range(1..=36_500));
+                ui.label("days");
+            }
+            DateFilter::Between => {
+                for (day, hint) in [
+                    (&mut f.from, "from 2026-01-01"),
+                    (&mut f.to, "to 2026-12-31"),
+                ] {
+                    let color = suction::parse_day(day)
+                        .is_err()
+                        .then(|| ui.visuals().error_fg_color);
+                    ui.add(
+                        egui::TextEdit::singleline(day)
+                            .hint_text(hint)
+                            .text_color_opt(color)
+                            .desired_width(105.0),
+                    )
+                    .on_hover_text("Year-month-day. Leave empty for no limit.");
+                }
+            }
+        }
+    });
+    if let Some(problem) = f.problem() {
+        ui.colored_label(ui.visuals().error_fg_color, format!("Filters: {problem}"));
+    }
+}
+
+fn date_filter_text(d: DateFilter) -> &'static str {
+    match d {
+        DateFilter::Any => "any time",
+        DateFilter::Newer => "in the last",
+        DateFilter::Older => "not in the last",
+        DateFilter::Between => "between",
+    }
 }
 
 /// What IMG_1.jpg from the Vacation folder would be called.
@@ -1723,10 +2116,30 @@ impl eframe::App for App {
                     self.history.sort_by(|a, b| a.when.cmp(&b.when));
                     self.history_changed();
                 }
+                Msg::Result(result) => self.results.push(result),
+                Msg::Downloaded(result) => {
+                    // Not if it was canceled in the meantime.
+                    if matches!(self.updating, Some(Updating::Downloading { .. })) {
+                        self.updating = Some(match result {
+                            Ok(file) => Updating::Ready(file),
+                            Err(e) => Updating::Failed(e),
+                        });
+                    }
+                }
                 Msg::Finished(report, record) => {
                     let mut saved = true;
-                    if self.settings.enable_undo && report.changed_anything() {
-                        self.history.push(HistoryEntry::new(report));
+                    let mut result = RunResult {
+                        root: report.root.clone(),
+                        text: report.outcome(),
+                        problems: report.errors,
+                        history_id: None,
+                    };
+                    let undoable = self.settings.enable_undo && report.changed_anything();
+                    let entry = undoable.then(|| HistoryEntry::new(report));
+                    result.history_id = entry.as_ref().map(|e| e.id);
+                    self.results.push(result);
+                    if let Some(entry) = entry {
+                        self.history.push(entry);
                         saved = self.history_changed();
                     }
                     if let Some(record) = record.filter(|_| saved) {
@@ -1752,6 +2165,7 @@ impl eframe::App for App {
                         self.enqueue_folders(
                             ctx,
                             request.folders.into_iter().map(PathBuf::from).collect(),
+                            request.profile,
                         );
                     }
                 }
@@ -1766,6 +2180,17 @@ impl eframe::App for App {
                 Msg::Update { manual, result } => self.update_finished(ctx, manual, result),
             }
         }
+
+        if !self.busy
+            && self.queue.is_empty()
+            && !self.quitting
+            && let Some(Updating::Ready(file)) = &self.updating
+        {
+            let file = file.clone();
+            self.install_update(ctx, &file);
+        }
+        #[cfg(windows)]
+        self.sync_context_menu();
 
         // Closing the window hides it to the tray instead of quitting. Without a
         // tray icon it quits, after stopping a running job.
@@ -1805,7 +2230,7 @@ impl eframe::App for App {
                 );
             }
             if !folders.is_empty() {
-                self.enqueue_folders(&ctx, folders);
+                self.enqueue_folders(&ctx, folders, None);
             }
         }
         let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
@@ -1835,6 +2260,13 @@ impl eframe::App for App {
             egui::Panel::top("progress").show(ui, |ui| {
                 ui.add_space(5.0);
                 self.progress_strip(ui);
+                ui.add_space(5.0);
+            });
+        }
+        if !self.results.is_empty() {
+            egui::Panel::top("results").show(ui, |ui| {
+                ui.add_space(5.0);
+                self.results_strip(ui);
                 ui.add_space(5.0);
             });
         }
