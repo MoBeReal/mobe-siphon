@@ -102,6 +102,18 @@ The last 50 runs are saved in
 `%LOCALAPPDATA%\MoBeSiphon\history.json`, so Undo still works after the
 app is closed and opened again.
 
+If the app crashes or the power goes out in the middle of a run, the run is in
+the history the next time the app starts, marked "interrupted", and can be
+undone. An undo that was interrupted stays in the history too: undo it again to
+put back the rest. (After a power cut, the last moments may be missing.)
+
+Some folders are refused: drive roots, your user folder itself, `Windows`,
+`Program Files`, `ProgramData` and `AppData` with everything in them (except
+folders in `AppData\Local\Temp`), and any folder that contains one of these.
+If a folder looks like a program (an .exe next to .dll files) or a code project
+(such as one with `.git` or `node_modules`), the app warns you and asks first,
+whatever its size. With a preview, the warning is shown there.
+
 `Thumbs.db`, `desktop.ini` and `.DS_Store` files are not pulled up. A folder
 that holds only these files counts as empty and is removed.
 
@@ -150,7 +162,8 @@ repository is **public**.
 * `src/suction.rs` has the file logic and its tests (`cargo test`).
 * `src/app.rs` has the window, menus, history and settings windows.
 * `src/settings.rs` holds the saved options. `src/logfile.rs` writes the log
-  files, and `src/history.rs` saves the undo history.
+  files, and `src/history.rs` saves the undo history. `src/journal.rs` keeps the
+  undo record of a run while it is still going.
 * `src/single_instance.rs` makes sure only one copy of the app runs. The
   copies talk over a named pipe.
 * `src/update.rs` checks GitHub for a newer release.

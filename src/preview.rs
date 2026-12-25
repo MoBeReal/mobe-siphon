@@ -15,6 +15,8 @@ pub struct PreviewRequest {
     pub items: Vec<PlanItem>,
     /// Files the filters leave out.
     pub filtered: usize,
+    /// Shown in red above the list.
+    pub warning: Option<String>,
     pub reply: Sender<Option<Approved>>,
 }
 
@@ -121,6 +123,9 @@ impl Preview {
             ui.heading("Preview");
             ui.add(egui::Label::new(suction::display(&self.request.root)).truncate());
         });
+        if let Some(warning) = &self.request.warning {
+            ui.colored_label(ui.visuals().error_fg_color, format!("⚠ {warning}"));
+        }
         ui.label(self.summary());
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -267,6 +272,7 @@ mod tests {
             root: root.clone(),
             items,
             filtered: 2,
+            warning: None,
             reply,
         });
         assert_eq!(

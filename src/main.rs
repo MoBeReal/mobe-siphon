@@ -17,6 +17,7 @@
 
 mod app;
 mod history;
+mod journal;
 mod logfile;
 mod migrate;
 mod preview;
