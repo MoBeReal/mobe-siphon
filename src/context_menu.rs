@@ -4,6 +4,7 @@
 
 use std::io;
 
+use crate::{PROFILE_ARG, encode_argument};
 use winreg::RegKey;
 use winreg::enums::HKEY_CURRENT_USER;
 
@@ -21,6 +22,58 @@ const ENTRIES: [(&str, &str, &str); 2] = [
         "%V",
     ),
 ];
+
+/// The submenus with the saved profiles: (registry key, folder argument).
+const PROFILE_MENUS: [(&str, &str); 2] = [
+    (r"Software\Classes\Directory\shell\MoBeSiphonProfiles", "%1"),
+    (
+        r"Software\Classes\Directory\Background\shell\MoBeSiphonProfiles",
+        "%V",
+    ),
+];
+
+/// Explorer doesn't show more items than this in such a submenu.
+pub const MAX_PROFILES: usize = 16;
+
+/// The profiles that are in the menu now.
+pub fn profiles() -> Vec<String> {
+    let Ok(items) =
+        RegKey::predef(HKEY_CURRENT_USER).open_subkey(format!(r"{}\shell", PROFILE_MENUS[0].0))
+    else {
+        return Vec::new();
+    };
+    items
+        .enum_keys()
+        .filter_map(|key| items.open_subkey(key.ok()?).ok()?.get_value("Profile").ok())
+        .collect()
+}
+
+/// Puts these profiles in the menu, instead of the ones that are there.
+pub fn set_profiles(names: &[String]) -> io::Result<()> {
+    delete_keys(&PROFILE_MENUS.map(|(path, _)| path))?;
+    if names.is_empty() {
+        return Ok(());
+    }
+    let exe = std::env::current_exe()?;
+    let exe = exe.display();
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    for (path, arg) in PROFILE_MENUS {
+        let (menu, _) = hkcu.create_subkey(path)?;
+        menu.set_value("MUIVerb", &"MoBe Siphon profiles")?;
+        menu.set_value("Icon", &format!("{exe},0"))?;
+        menu.set_value("SubCommands", &"")?; // the items are in "shell" below
+        for (i, name) in names.iter().take(MAX_PROFILES).enumerate() {
+            let (item, _) = menu.create_subkey(format!(r"shell\{i:03}"))?;
+            // A single & would underline the next letter.
+            item.set_value("MUIVerb", &name.replace('&', "&&"))?;
+            item.set_value("Profile", name)?;
+            let (command, _) = item.create_subkey("command")?;
+            let profile = format!("{PROFILE_ARG}{}", encode_argument(name));
+            command.set_value("", &format!("\"{exe}\" {profile} \"{arg}\""))?;
+        }
+    }
+    Ok(())
+}
 
 pub fn is_registered() -> bool {
     RegKey::predef(HKEY_CURRENT_USER)
@@ -45,7 +98,8 @@ pub fn register() -> io::Result<()> {
 }
 
 pub fn unregister() -> io::Result<()> {
-    delete_keys(ENTRIES.map(|(path, _, _)| path))
+    delete_keys(&ENTRIES.map(|(path, _, _)| path))?;
+    set_profiles(&[])
 }
 
 /// The entries from before the app was renamed (version 0.5 and earlier).
@@ -63,12 +117,12 @@ pub fn move_from_old_name() -> io::Result<bool> {
     {
         return Ok(false);
     }
-    delete_keys(OLD_KEYS)?;
+    delete_keys(&OLD_KEYS)?;
     register()?;
     Ok(true)
 }
 
-fn delete_keys(paths: [&str; 2]) -> io::Result<()> {
+fn delete_keys(paths: &[&str]) -> io::Result<()> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     for path in paths {
         match hkcu.delete_subkey_all(path) {
@@ -77,4 +131,30 @@ fn delete_keys(paths: [&str; 2]) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profiles_are_listed_and_replaced() {
+        let before = profiles();
+        let names: Vec<String> = ["A & B", "Été", "Photos"].map(String::from).into();
+        set_profiles(&names).unwrap();
+        assert_eq!(profiles(), names);
+        let command: String = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(format!(r"{}\shell\000\command", PROFILE_MENUS[0].0))
+            .unwrap()
+            .get_value("")
+            .unwrap();
+        assert!(
+            command.ends_with(r#"" --profile=A=20=26=20B "%1""#),
+            "{command}"
+        );
+        set_profiles(&names[2..]).unwrap();
+        assert_eq!(profiles(), names[2..]);
+        set_profiles(&before).unwrap();
+        assert_eq!(profiles(), before);
+    }
 }

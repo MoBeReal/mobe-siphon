@@ -86,28 +86,142 @@ pub struct Filters {
     pub max_mb: f64,
     /// Names of subfolders to leave alone, separated by commas.
     pub skip_folders: String,
+    /// What the list in `names` means.
+    pub by_name: TypeFilter,
+    /// File names separated by commas; `*` and `?` stand for any text and any
+    /// character. A name without them is looked for anywhere in the file name.
+    pub names: String,
+    pub dates: DateFilter,
+    /// For [`DateFilter::Newer`] and [`DateFilter::Older`].
+    pub days: u32,
+    /// For [`DateFilter::Between`], "YYYY-MM-DD", both included. Either can be empty.
+    pub from: String,
+    pub to: String,
+}
+
+/// Which files to pull up by the day they were last changed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DateFilter {
+    #[default]
+    Any,
+    /// Changed in the last `days` days.
+    Newer,
+    /// Not changed in the last `days` days.
+    Older,
+    Between,
+}
+
+/// "2026-12-24", or None for an empty text.
+pub fn parse_day(text: &str) -> Result<Option<chrono::NaiveDate>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
+        .map(Some)
+        .map_err(|_| format!("\"{text}\" is not a date like 2026-12-24"))
+}
+
+/// Does the pattern (`*` = any text, `?` = one character) cover the whole name?
+fn wildcard(pattern: &[char], name: &[char]) -> bool {
+    let (mut p, mut n) = (0, 0);
+    // Where the last * was, and how much of the name it covers so far.
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        if pattern.get(p) == Some(&'*') {
+            star = Some((p, n));
+            p += 1;
+        } else if pattern.get(p).is_some_and(|c| *c == '?' || *c == name[n]) {
+            p += 1;
+            n += 1;
+        } else if let Some((at, covered)) = star {
+            star = Some((at, covered + 1));
+            (p, n) = (at + 1, covered + 1);
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|c| *c == '*')
+}
+
+fn name_in(list: &str, path: &Path) -> bool {
+    let name: Vec<char> = lower_name(path).chars().collect();
+    list.split([',', ';'])
+        .map(|p| p.trim().to_lowercase())
+        .filter(|p| !p.is_empty())
+        .any(|p| {
+            let p = if p.contains(['*', '?']) {
+                p
+            } else {
+                format!("*{p}*")
+            };
+            wildcard(&p.chars().collect::<Vec<_>>(), &name)
+        })
 }
 
 impl Filters {
-    fn wants(&self, path: &Path) -> bool {
-        let listed = |p: &Path| {
-            p.extension()
-                .is_some_and(|e| extension_in(&self.extensions, &e.to_string_lossy()))
-        };
-        let type_ok = match self.types {
-            _ if self.extensions.trim().is_empty() => true,
-            TypeFilter::All => true,
-            TypeFilter::Only => listed(path),
-            TypeFilter::Skip => !listed(path),
-        };
-        if !type_ok || (self.min_mb <= 0.0 && self.max_mb <= 0.0) {
-            return type_ok;
+    /// What is wrong with the filters, if they can't be used as they are.
+    pub fn problem(&self) -> Option<String> {
+        if self.dates != DateFilter::Between {
+            return None;
         }
-        let Ok(size) = fs::symlink_metadata(path).map(|m| m.len() as f64 / (1024.0 * 1024.0))
-        else {
+        match (parse_day(&self.from), parse_day(&self.to)) {
+            (Err(e), _) | (_, Err(e)) => Some(e),
+            (Ok(Some(from)), Ok(Some(to))) if from > to => {
+                Some(format!("{from} is after {to}, so no file can match"))
+            }
+            _ => None,
+        }
+    }
+
+    fn wants(&self, path: &Path) -> bool {
+        let passes = |mode: TypeFilter, list: &str, listed: &dyn Fn() -> bool| match mode {
+            _ if list.trim().is_empty() => true,
+            TypeFilter::All => true,
+            TypeFilter::Only => listed(),
+            TypeFilter::Skip => !listed(),
+        };
+        if !passes(self.types, &self.extensions, &|| {
+            path.extension()
+                .is_some_and(|e| extension_in(&self.extensions, &e.to_string_lossy()))
+        }) || !passes(self.by_name, &self.names, &|| name_in(&self.names, path))
+        {
+            return false;
+        }
+        let any_size = self.min_mb <= 0.0 && self.max_mb <= 0.0;
+        if any_size && self.dates == DateFilter::Any {
+            return true;
+        }
+        let Ok(meta) = fs::symlink_metadata(path) else {
             return true; // the problem is reported when the file is pulled up
         };
-        size >= self.min_mb && (self.max_mb <= 0.0 || size <= self.max_mb)
+        let size = meta.len() as f64 / (1024.0 * 1024.0);
+        let size_ok = size >= self.min_mb && (self.max_mb <= 0.0 || size <= self.max_mb);
+        size_ok && (self.dates == DateFilter::Any || self.wants_date(meta.modified().ok()))
+    }
+
+    /// A file without a readable date is left where it is.
+    fn wants_date(&self, changed: Option<std::time::SystemTime>) -> bool {
+        let Some(changed) = changed else {
+            return false;
+        };
+        let age = std::time::Duration::from_secs(u64::from(self.days) * 24 * 60 * 60);
+        // A date in the future counts as new.
+        let recent = changed.elapsed().map_or(true, |e| e <= age);
+        match self.dates {
+            DateFilter::Any => true,
+            DateFilter::Newer => recent,
+            DateFilter::Older => !recent,
+            DateFilter::Between => {
+                let day = chrono::DateTime::<chrono::Local>::from(changed).date_naive();
+                match (parse_day(&self.from), parse_day(&self.to)) {
+                    (Ok(from), Ok(to)) => {
+                        from.is_none_or(|d| day >= d) && to.is_none_or(|d| day <= d)
+                    }
+                    _ => false,
+                }
+            }
+        }
     }
 
     fn skips_folder(&self, dir: &Path) -> bool {
@@ -176,6 +290,9 @@ pub struct Options {
     /// Sort the files in the folder into these folders after pulling them up.
     pub sort: Option<Vec<Category>>,
     pub filters: Option<Filters>,
+    /// Treat each subfolder of the folder as a folder of its own: files are
+    /// pulled up into it, and not further.
+    pub each_subfolder: bool,
     /// Set after a preview: only do what was approved there.
     pub approved: Option<Approved>,
 }
@@ -206,9 +323,36 @@ impl Default for Options {
             suffix: String::new(),
             sort: None,
             filters: None,
+            each_subfolder: false,
             approved: None,
         }
     }
+}
+
+/// The folder that files at `path` are pulled up into.
+fn home(root: &Path, each_subfolder: bool, path: &Path) -> PathBuf {
+    match path.strip_prefix(root).ok().and_then(|p| p.iter().next()) {
+        Some(first) if each_subfolder => root.join(first),
+        _ => root.to_path_buf(),
+    }
+}
+
+/// Is this file directly in the folder that files are pulled up into?
+pub fn is_home(root: &Path, each_subfolder: bool, file: &Path) -> bool {
+    file.parent() == Some(&home(root, each_subfolder, file))
+}
+
+/// The folders a run pulls files up into: the folder itself, or each of its
+/// subfolders.
+fn homes(root: &Path, opts: &Options) -> std::io::Result<Vec<PathBuf>> {
+    if !opts.each_subfolder {
+        return Ok(vec![root.to_path_buf()]);
+    }
+    Ok(sorted_entries(root)?
+        .into_iter()
+        .filter(|e| e.is_dir && !opts.skips_folder(&e.path))
+        .map(|e| e.path)
+        .collect())
 }
 
 /// Files Windows (and macOS) create on their own in folders. They are not
@@ -292,6 +436,8 @@ pub struct Duplicate {
 #[serde(default)]
 pub struct Report {
     pub root: PathBuf,
+    /// See [`Options::each_subfolder`].
+    pub each_subfolder: bool,
     /// Pulled-up files first, then sorted files, in the order they happened.
     pub moves: Vec<Move>,
     pub sorted: usize,
@@ -330,8 +476,9 @@ impl Report {
         let tagged = |p: &Path| p.file_name().is_some_and(|n| has_tag(&n.to_string_lossy()));
         (self.sorted, self.renamed, self.marked) = (0, 0, 0);
         for m in &self.moves {
-            let was_here = m.from.parent() == Some(&self.root);
-            if m.to.parent() != Some(&self.root) {
+            let is_home = |p: &Path| is_home(&self.root, self.each_subfolder, p);
+            let was_here = is_home(&m.from);
+            if !is_home(&m.to) {
                 self.sorted += 1;
             } else if was_here {
                 self.renamed += 1;
@@ -344,6 +491,47 @@ impl Report {
 
     pub fn changed_anything(&self) -> bool {
         !self.moves.is_empty() || !self.duplicates.is_empty() || !self.removed_dirs.is_empty()
+    }
+}
+
+impl Report {
+    /// "240 files moved, 3 duplicates removed", for the window.
+    pub fn outcome(&self) -> String {
+        let mut parts = Vec::new();
+        for (n, one, many) in [
+            (self.pulled(), "file moved", "files moved"),
+            (self.sorted, "file sorted", "files sorted"),
+            (
+                self.marked,
+                "file marked as duplicate",
+                "files marked as duplicates",
+            ),
+            (
+                self.duplicates.len(),
+                "duplicate removed",
+                "duplicates removed",
+            ),
+            (
+                self.removed_dirs.len(),
+                "empty folder removed",
+                "empty folders removed",
+            ),
+            (
+                self.filtered,
+                "file left out by the filters",
+                "files left out by the filters",
+            ),
+        ] {
+            if n > 0 {
+                let what = if n == 1 { one } else { many };
+                parts.push(format!("{} {what}", crate::app::group_digits(n)));
+            }
+        }
+        if parts.is_empty() {
+            parts.push("nothing to move".into());
+        }
+        let canceled = if self.canceled { "canceled: " } else { "" };
+        format!("{canceled}{}", parts.join(", "))
     }
 }
 
@@ -586,6 +774,14 @@ pub fn scan(root: &Path, opts: &Options, hooks: &mut Hooks) -> Scan {
     let skip = sorting_folder_names(opts);
     if let Ok(entries) = sorted_entries(root) {
         scan.special = Special::look(root, &entries);
+    }
+    for home in homes(root, opts).unwrap_or_default() {
+        let Ok(entries) = sorted_entries(&home) else {
+            continue;
+        };
+        if scan.special.is_none() {
+            scan.special = Special::look(&home, &entries);
+        }
         for e in entries
             .iter()
             .filter(|e| e.is_dir && !skip.contains(&lower_name(&e.path)))
@@ -716,7 +912,7 @@ pub fn plan(root: &Path, opts: &Options, files: usize, hooks: &mut Hooks) -> Pla
         let i = at.remove(&m.from).unwrap_or(items.len());
         at.insert(m.to.clone(), i);
         if i == items.len() {
-            let action = if m.from.parent() == Some(root) {
+            let action = if is_home(root, opts.each_subfolder, &m.from) {
                 Action::Change { to: m.to }
             } else {
                 Action::Pull { to: m.to }
@@ -789,7 +985,7 @@ impl<'a, 'h> Run<'a, 'h> {
     ) -> Self {
         prints.forget_changed_files();
         Run {
-            root,
+            root: root.to_path_buf(),
             opts,
             remover,
             hooks,
@@ -797,8 +993,10 @@ impl<'a, 'h> Run<'a, 'h> {
             progress: Progress::default(),
             report: Report {
                 root: root.to_path_buf(),
+                each_subfolder: opts.each_subfolder,
                 ..Default::default()
             },
+            moved: 0,
             known: HashMap::new(),
             prints,
             counter: 0,
@@ -848,7 +1046,7 @@ impl<'a, 'h> Run<'a, 'h> {
 
     /// The files now in the folder (in a preview: that would be there).
     fn files_in_root(&self) -> std::io::Result<Vec<PathBuf>> {
-        let mut files: Vec<PathBuf> = sorted_entries(self.root)?
+        let mut files: Vec<PathBuf> = sorted_entries(&self.root)?
             .into_iter()
             .filter(|e| !e.is_dir && !e.is_link)
             .map(|e| e.path)
@@ -858,7 +1056,7 @@ impl<'a, 'h> Run<'a, 'h> {
             files.extend(
                 p.added
                     .values()
-                    .filter(|f| f.parent() == Some(self.root))
+                    .filter(|f| f.parent() == Some(&self.root))
                     .cloned(),
             );
             files.sort_by_key(|f| lower_name(f));
@@ -874,12 +1072,15 @@ impl<'a, 'h> Run<'a, 'h> {
 }
 
 struct Run<'a, 'h> {
-    root: &'a Path,
+    /// The folder files are being pulled up into now.
+    root: PathBuf,
     opts: &'a Options,
     remover: &'a mut dyn Remover,
     hooks: &'a mut Hooks<'h>,
     /// Files in the subfolders, from the scan.
     files: usize,
+    /// Files handled in the folders that are done (see `homes`).
+    moved: usize,
     progress: Progress,
     report: Report,
     /// Files in the folder that new ones are compared with, by size.
@@ -945,11 +1146,34 @@ impl Run<'_, '_> {
     }
 
     fn go(&mut self) {
-        let root = self.root;
-        self.info(format!("Parent Directory: {}", display(root)));
-        let entries = match sorted_entries(root) {
+        let root = self.root.clone();
+        self.info(format!("Parent Directory: {}", display(&root)));
+        match homes(&root, self.opts) {
+            Ok(homes) => {
+                for home in homes {
+                    if self.canceled() {
+                        break;
+                    }
+                    self.root = home;
+                    self.known.clear(); // only compared within one folder
+                    self.counter = 0;
+                    self.pull_up();
+                }
+            }
+            Err(e) => return self.error(format!("cannot read {}: {e}", display(&root))),
+        }
+        self.summary();
+    }
+
+    /// Pulls the files below `self.root` up into it.
+    fn pull_up(&mut self) {
+        let root = self.root.clone();
+        if self.opts.each_subfolder {
+            self.info(format!("Pulling up into: {}", display(&root)));
+        }
+        let entries = match sorted_entries(&root) {
             Ok(e) => e,
-            Err(e) => return self.error(format!("cannot read {}: {e}", display(root))),
+            Err(e) => return self.error(format!("cannot read {}: {e}", display(&root))),
         };
 
         let skip = sorting_folder_names(self.opts);
@@ -986,6 +1210,7 @@ impl Run<'_, '_> {
 
         if !self.canceled() {
             self.start_stage(Stage::Moving, self.files);
+            self.progress.done = self.moved;
         }
         for e in &entries {
             if !e.is_dir {
@@ -1004,13 +1229,17 @@ impl Run<'_, '_> {
             }
         }
 
+        self.moved = self.progress.done;
+
         let opts = self.opts;
         if let Some(categories) = &opts.sort
             && !self.canceled()
         {
             self.sort_root(categories);
         }
+    }
 
+    fn summary(&mut self) {
         let rep = &self.report;
         let mut parts = vec![format!("{} file(s) moved", rep.pulled())];
         match self.opts.duplicates {
@@ -1196,7 +1425,7 @@ impl Run<'_, '_> {
             self.mark_existing(original, size);
             name = with_tag(&name);
         }
-        let target = self.free_target(self.root, &name);
+        let target = self.free_target(&self.root, &name);
         if self.move_file(source, &target) {
             if original.is_some() && mode == Duplicates::Mark {
                 self.report.marked += 1;
@@ -1385,10 +1614,10 @@ impl Run<'_, '_> {
 
     /// Moves the files in the folder into Images, Music, ... by extension.
     fn sort_root(&mut self, categories: &[Category]) {
-        let root = self.root;
+        let root = self.root.clone();
         let mut files = match self.files_in_root() {
             Ok(files) => files,
-            Err(e) => return self.error(format!("cannot read {}: {e}", display(root))),
+            Err(e) => return self.error(format!("cannot read {}: {e}", display(&root))),
         };
         files.retain(|f| self.may_change(f));
         self.start_stage(Stage::Sorting, files.len());
@@ -1716,8 +1945,9 @@ pub fn clean_chars(s: &str) -> String {
 #[derive(Debug)]
 pub struct Undone {
     /// Number of things that went wrong (each is also in the log).
-    #[allow(dead_code)] // the app shows the log; the tests check this
     pub errors: usize,
+    /// Moves undone and duplicates brought back.
+    pub put_back: usize,
     /// The parts that could not be put back (empty if everything worked), so
     /// they can stay in the history and be tried again later.
     pub left: Report,
@@ -1959,7 +2189,11 @@ pub fn undo(report: &Report, hooks: &mut Hooks) -> Undone {
                 .into(),
         );
     }
-    Undone { errors, left }
+    Undone {
+        errors,
+        put_back: undone + restored,
+        left,
+    }
 }
 
 /// Restores files from the Recycle Bin. The bin is read only once, however
@@ -3197,7 +3431,7 @@ mod tests {
             let root = tricky_tree("crash_run");
             let records = temp_root("crash_run_records");
             let before = tree(&root);
-            let mut journal = Journal::start(&records, &root).unwrap();
+            let mut journal = Journal::start(&records, &root, false).unwrap();
             let done = crash_at(stop, |hooks| {
                 let j = Some(&mut journal);
                 let prints = Fingerprints::default();
@@ -3316,6 +3550,151 @@ mod tests {
         let project = Special::Project(root.clone());
         assert_eq!(scan(&root, &opts).special, Some(project));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pulls_up_within_each_subfolder() {
+        let root = temp_root("each");
+        touch(&root.join("top.txt"), "top");
+        touch(&root.join("S1/disc/a.mkv"), "a1");
+        touch(&root.join("S1/disc/b.txt"), "same");
+        touch(&root.join("S1/b2.txt"), "same");
+        touch(&root.join("S2/x/y/a.mkv"), "a2");
+        touch(&root.join("S2/x/b.txt"), "same"); // a copy, but of a file in S1
+        touch(&root.join("Extras/x/c.txt"), "c");
+        let root = validate(&root).unwrap();
+        let before = tree(&root);
+        let opts = Options {
+            each_subfolder: true,
+            duplicates: Duplicates::Mark,
+            prefix: "{n} ".into(),
+            sort: Some(vec![Category::new("Movies", "mkv")]),
+            filters: Some(Filters {
+                skip_folders: "extras".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(scan(&root, &opts).files, 4);
+        let cancel = AtomicBool::new(false);
+        let plan = plan(
+            &root,
+            &opts,
+            4,
+            &mut Hooks {
+                log: &mut |_, _| {},
+                progress: &mut |_| {},
+                cancel: &cancel,
+            },
+        );
+        assert_eq!(tree(&root), before);
+
+        let report = run_ok(&root, &opts);
+        let files: Vec<String> = tree(&root)
+            .into_iter()
+            .map(|(name, _)| name)
+            .filter(|n| !n.ends_with('/'))
+            .collect();
+        assert_eq!(
+            files,
+            [
+                "Extras/x/c.txt",
+                "S1/002 b_DUPLICATE.txt",
+                "S1/Movies/001 a.mkv",
+                "S1/b2_DUPLICATE.txt",
+                "S2/001 b.txt",
+                "S2/Movies/002 a.mkv",
+                "top.txt",
+            ]
+        );
+        assert_eq!((report.pulled(), report.sorted, report.renamed), (4, 2, 1));
+        let mut counted = report.clone();
+        counted.count_moves();
+        assert_eq!(
+            (counted.pulled(), counted.sorted, counted.renamed),
+            (4, 2, 1)
+        );
+        // The preview said the same.
+        let pulls = |i: &&PlanItem| matches!(i.action, Action::Pull { .. });
+        assert_eq!(plan.items.iter().filter(pulls).count(), 4);
+        for item in &plan.items {
+            if let Action::Pull { to } | Action::Change { to } = &item.action {
+                assert!(to.exists(), "{}", display(to));
+            }
+        }
+
+        assert_eq!(undo(&report, &mut quiet()).errors, 0);
+        assert_eq!(tree(&root), before);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn filters_by_name() {
+        let wants = |by_name, names: &str, file: &str| {
+            let f = Filters {
+                by_name,
+                names: names.into(),
+                ..Default::default()
+            };
+            f.wants(Path::new(file))
+        };
+        use TypeFilter::{All, Only, Skip};
+        assert!(!wants(Skip, "*sample*", "a/My.Sample.mkv"));
+        assert!(!wants(Skip, "sample", "a/My.Sample.mkv"));
+        assert!(wants(Skip, "sample", "Sample/film.mkv")); // only the file's own name
+        assert!(wants(Only, "x, IMG_????.jpg", "img_0001.JPG"));
+        assert!(!wants(Only, "IMG_????.jpg", "img_00012.jpg"));
+        assert!(wants(Only, "*a*b*c", "xxaxabxbc"));
+        assert!(!wants(Only, "*a*b*c", "xxaxabxb"));
+        assert!(wants(Only, " ", "x")); // nothing typed yet: no filter
+        assert!(wants(All, "x", "y") && wants(Only, "*", "y"));
+        assert!(wants(Only, "Été*", "été 2026.jpg"));
+    }
+
+    #[test]
+    fn filters_by_date() {
+        let root = temp_root("dates");
+        let day = |d: &str| {
+            let noon = parse_day(d).unwrap().unwrap().and_hms_opt(12, 0, 0);
+            let local = noon.unwrap().and_local_timezone(chrono::Local).unwrap();
+            std::time::SystemTime::from(local)
+        };
+        let file = |name: &str, date: std::time::SystemTime| {
+            let p = root.join(name);
+            touch(&p, "x");
+            let f = fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(date).unwrap();
+            p
+        };
+        let old = file("old", day("2020-05-10"));
+        let new = file("new", std::time::SystemTime::now());
+        let with = |dates, from: &str, to: &str| Filters {
+            dates,
+            days: 7,
+            from: from.into(),
+            to: to.into(),
+            ..Default::default()
+        };
+        let newer = with(DateFilter::Newer, "", "");
+        assert!(newer.wants(&new) && !newer.wants(&old));
+        let older = with(DateFilter::Older, "", "");
+        assert!(!older.wants(&new) && older.wants(&old));
+        for (from, to, wanted) in [
+            ("2020-05-10", "2020-05-10", true),
+            ("2020-05-11", "", false),
+            ("", "2020-05-09", false),
+            (" 2020-01-01", "", true),
+            ("", "", true),
+            ("soon", "", false),
+        ] {
+            let f = with(DateFilter::Between, from, to);
+            assert_eq!(f.wants(&old), wanted, "{from} to {to}");
+        }
+        let problem = |from, to| with(DateFilter::Between, from, to).problem();
+        assert!(problem("2020-01-01", "").is_none());
+        assert!(problem("2020-13-01", "").is_some());
+        assert!(problem("2020-02-01", "2020-01-01").is_some());
+        fs::remove_dir_all(&root).unwrap();
     }
 }
 

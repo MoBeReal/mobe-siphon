@@ -4,6 +4,7 @@
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -18,11 +19,16 @@ const MAX_ENTRIES: usize = 50;
 pub struct HistoryEntry {
     pub when: String,
     pub report: Report,
+    /// Tells runs apart while the app is open (0 for the ones from the file).
+    #[serde(skip)]
+    pub id: u64,
 }
 
 impl HistoryEntry {
     pub fn new(report: Report) -> Self {
+        static COUNT: AtomicU64 = AtomicU64::new(1);
         Self {
+            id: COUNT.fetch_add(1, Ordering::Relaxed),
             when: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
             report,
         }
@@ -198,7 +204,7 @@ mod tests {
     fn unfinished_runs_are_added_to_the_history_once() {
         let dir = temp_dir("unfinished");
         let running = dir.join("running");
-        let mut j = Journal::start(&running, Path::new("root")).unwrap();
+        let mut j = Journal::start(&running, Path::new("root"), false).unwrap();
         j.note(&Step::Move(Move {
             from: "root/s/a".into(),
             to: "root/a".into(),

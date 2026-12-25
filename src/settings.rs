@@ -30,6 +30,8 @@ pub struct Settings {
     /// Light, dark, or whatever Windows is set to.
     pub theme: Theme,
     pub always_on_top: bool,
+    /// See `Options::each_subfolder`.
+    pub each_subfolder: bool,
     pub remove_empty_dirs: bool,
     pub use_recycle_bin: bool,
     /// What to do with files whose content is the same as one already there.
@@ -69,6 +71,7 @@ impl Default for Settings {
         Self {
             theme: Theme::System,
             always_on_top: true,
+            each_subfolder: false,
             remove_empty_dirs: true,
             use_recycle_bin: true,
             duplicates: Duplicates::Keep,
@@ -106,6 +109,7 @@ impl Settings {
 
     pub fn options(&self) -> Options {
         Options {
+            each_subfolder: self.each_subfolder,
             remove_empty_dirs: self.remove_empty_dirs,
             duplicates: self.duplicates,
             prefix: self.prefix.clone(),
@@ -119,6 +123,7 @@ impl Settings {
     /// The options a profile remembers, as they are set now.
     pub fn rules(&self) -> Rules {
         Rules {
+            each_subfolder: self.each_subfolder,
             remove_empty_dirs: self.remove_empty_dirs,
             use_recycle_bin: self.use_recycle_bin,
             duplicates: self.duplicates,
@@ -138,6 +143,7 @@ impl Settings {
         };
         let r = p.rules.clone();
         self.profile = p.name.clone();
+        self.each_subfolder = r.each_subfolder;
         self.remove_empty_dirs = r.remove_empty_dirs;
         self.use_recycle_bin = r.use_recycle_bin;
         self.duplicates = r.duplicates;
@@ -200,6 +206,7 @@ pub struct Profile {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Rules {
+    pub each_subfolder: bool,
     pub remove_empty_dirs: bool,
     pub use_recycle_bin: bool,
     pub duplicates: Duplicates,

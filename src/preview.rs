@@ -12,6 +12,7 @@ use crate::suction::{self, Action, Approved, PlanItem};
 /// Sent by the worker thread, which waits for the reply. None means Cancel.
 pub struct PreviewRequest {
     pub root: PathBuf,
+    pub each_subfolder: bool,
     pub items: Vec<PlanItem>,
     /// Files the filters leave out.
     pub filtered: usize,
@@ -67,7 +68,7 @@ impl Preview {
     fn search_changed(&mut self) {
         let wanted = self.search.trim().to_lowercase();
         let matches = |item: &PlanItem| {
-            let (what, target) = describe(item, &self.request.root);
+            let (what, target) = describe(item, &self.request);
             let source = relative(&item.source, &self.request.root);
             [source.as_str(), what, target.as_str()]
                 .iter()
@@ -192,7 +193,7 @@ impl Preview {
 
     fn row(&mut self, ui: &mut egui::Ui, i: usize, height: f32) {
         let item = &self.request.items[i];
-        let (what, target) = describe(item, &self.request.root);
+        let (what, target) = describe(item, &self.request);
         let ticked = self.ticked[i];
         let visuals = ui.visuals();
         let color = match item.action {
@@ -222,10 +223,11 @@ impl Preview {
 }
 
 /// What happens to the item, and the text for the last column.
-fn describe(item: &PlanItem, root: &Path) -> (&'static str, String) {
+fn describe(item: &PlanItem, request: &PreviewRequest) -> (&'static str, String) {
+    let root = &request.root;
     match &item.action {
         Action::Pull { to } => ("Move", format!("→ {}", relative(to, root))),
-        Action::Change { to } if to.parent() == Some(root) => {
+        Action::Change { to } if suction::is_home(root, request.each_subfolder, to) => {
             ("Rename", format!("→ {}", relative(to, root)))
         }
         Action::Change { to } => ("Sort", format!("→ {}", relative(to, root))),
@@ -270,6 +272,7 @@ mod tests {
         let (reply, answer) = std::sync::mpsc::channel();
         let mut p = Preview::new(PreviewRequest {
             root: root.clone(),
+            each_subfolder: false,
             items,
             filtered: 2,
             warning: None,
